@@ -1,0 +1,19 @@
+{
+  "name": "Fast Ganon + Keysanity",
+  "mode": "open",
+  "goal": "fast_ganon",
+  "glitches": "none",
+  "item_placement": "advanced",
+  "dungeon_items": "full",
+  "accessibility": "items",
+  "weapons": "randomized",
+  "hints": "on",
+  "spoilers": "on",
+  "tournament": false,
+  "allow_quickswap": true,
+  "crystals": { "tower": "7", "ganon": "7" },
+  "item": { "pool": "normal", "functionality": "normal" },
+  "enemizer": { "boss_shuffle": "simple" },
+  "pool_tweaks": { "quarter_magic": true, "triforce_pieces_total": 30 },
+  "eq": []
+}

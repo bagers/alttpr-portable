@@ -1,0 +1,32 @@
+# Local dev tools & build artifacts
+.tools/
+build/
+build-aarch64/
+dist/
+*.muxzip
+*.tar.gz
+
+# User ROMs & generated seeds (NEVER commit copyrighted ROMs!)
+*.sfc
+*.smc
+*.rom
+staging/
+output/
+config.json
+
+# PHP / Composer local caches
+backend/vendor/
+backend/storage/
+backend/bootstrap/cache/
+backend/.phpunit.cache/
+.phpunit.result.cache
+
+# Enemizer x64 test oracle (downloaded locally for tests)
+.oracle/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~

@@ -1,0 +1,14 @@
+# Fetches the verified static ARM64 PHP 8.2 CLI binary via static-php-cli
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+FROM debian:bookworm-slim
+
+ARG PHP_VERSION=8.2.32
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends curl ca-certificates tar file && \
+    rm -rf /var/lib/apt/lists/* && \
+    mkdir -p /out && \
+    curl -fsSL "https://dl.static-php.dev/static-php-cli/common/php-${PHP_VERSION}-cli-linux-aarch64.tar.gz" \
+      | tar -xz -C /out && \
+    chmod +x /out/php && \
+    file /out/php

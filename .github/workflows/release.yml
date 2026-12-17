@@ -1,0 +1,46 @@
+name: Release muOS Package
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-muos-release:
+    name: Build ARM64 muOS .muxzip & Publish Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build ARM64 UI binary via Docker
+        run: |
+          docker build -f docker/Dockerfile.ui-aarch64 -t alttpr-ui-aarch64 .
+          docker run --rm -v "$PWD:/src" alttpr-ui-aarch64
+
+      - name: Fetch static ARM64 PHP 8.2 binary
+        run: |
+          mkdir -p .tools/aarch64/bin
+          curl -fsSL "https://dl.static-php.dev/static-php-cli/common/php-8.2.32-cli-linux-aarch64.tar.gz" \
+            | tar -xz -C .tools/aarch64/bin
+          chmod +x .tools/aarch64/bin/php
+          file .tools/aarch64/bin/php
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: bcmath, mbstring, zlib, openssl
+
+      - name: Build muOS .muxzip package
+        run: |
+          HOST_PHP="$(command -v php)" bash scripts/build_muxzip.sh
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.muxzip
+            dist/SHA256SUMS.txt
