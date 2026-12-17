@@ -23,9 +23,9 @@ Powered by an embedded headless port of [`sporchia/alttp_vt_randomizer`](https:/
 
 ## Installation on muOS (Anbernic RG35XX-H)
 
-1. Download the latest `alttpr-portable-vX.Y.Z-muos-aarch64.muxzip` from [GitHub Releases](../../releases).
-2. Copy the `.muxzip` file to `/mnt/sdcard/ARCHIVE/` (SD2) or `/mnt/mmc/ARCHIVE/` (SD1).
-3. On your handheld, open **Applications → Archive Manager** and install `alttpr-portable-...muxzip`.
+1. Download the latest `alttpr-portable-vX.Y.Z-muos-aarch64.muxapp` from [GitHub Releases](../../releases).
+2. Copy the `.muxapp` file to `/mnt/sdcard/ARCHIVE/` (SD2) or `/mnt/mmc/ARCHIVE/` (SD1).
+3. On your handheld, open **Applications → Archive Manager** and install `alttpr-portable-...muxapp`.
 4. Launch **ALTTPR Portable** from **Applications**.
 5. On first launch, choose your target card (**SD2** or **SD1**) and browse to your legally obtained, unheadered Japanese v1.0 *A Link to the Past* ROM (`MD5: 03a63945398191337e896e5771f77173`).
 

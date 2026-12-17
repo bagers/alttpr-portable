@@ -3,6 +3,7 @@
 build/
 build-aarch64/
 dist/
+*.muxapp
 *.muxzip
 *.tar.gz
 

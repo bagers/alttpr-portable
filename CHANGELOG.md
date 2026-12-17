@@ -15,4 +15,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Classic *A Link to the Past* 640×480 C++17 + SDL2 frontend with Nintendo (`A` Confirm / `B` Back) gamepad controls.
 - Multi-batch staging workflow with smart `batch##` detection and paired `n_` prefixing into `<SD>/ROMS/Zelda Randomizer/batch##/`.
 - One-time JP 1.0 Base ROM setup wizard (auto-triggers if ROM is missing) and SD1/SD2 target selection for muOS.
-- Packaging for muOS (`.muxzip`) with static ARM64 (`aarch64`) PHP 8.2 runtime and GitHub Actions CI/release workflows.
+- Packaging for muOS (`.muxapp`) with static ARM64 (`aarch64`) PHP 8.2 runtime and GitHub Actions CI/release workflows.
