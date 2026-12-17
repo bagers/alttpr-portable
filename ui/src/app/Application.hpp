@@ -50,14 +50,17 @@ enum class OverlayMode {
     None,
     SetupWizard,
     FileBrowser,
+    DirBrowser,
     Generating,
     MessageModal,
     ConfirmQuit,
+    ConfirmUninstall,
 };
 
 struct OptionItem {
     std::string label;
     std::string help;
+    std::function<std::string()> getHelp;
     bool isToggle = false;
     bool isAction = false;
     std::function<std::string()> getValue;
@@ -68,7 +71,11 @@ struct OptionItem {
 
 class Application {
 public:
-    Application(std::filesystem::path appRoot, std::filesystem::path phpBin);
+    static constexpr int kExitCodeUninstall = 42;
+
+    Application(std::filesystem::path appRoot,
+                std::filesystem::path phpBin,
+                std::filesystem::path logFile = {});
     ~Application();
 
     bool init();
@@ -83,7 +90,14 @@ private:
     void handleStagingAction(Action act);
     void handleSetupAction(Action act);
     void handleBrowserAction(Action act);
+    void handleDirBrowserAction(Action act);
     void handleGeneratingAction(Action act);
+    void handleUninstallAction(Action act);
+
+    void openRomFileBrowser();
+    void openOutputDirBrowser(OverlayMode returnOverlay);
+    void cycleStorageRoot(int delta);
+    const StorageRoot* activeStorageRoot() const;
 
     void rebuildCurrentTabOptions();
     void refreshStaging();
@@ -92,11 +106,14 @@ private:
     void runFinalizeStaging();
     void showMessage(const std::string& title, const std::string& body, bool isError = false);
     void saveAppConfig();
+    void silenceAndDeleteCurrentLog();
+    void clearSavedLogs();
 
     std::filesystem::path outputBaseDir() const;
     std::filesystem::path stagingDir() const;
     std::filesystem::path configPath() const;
     std::filesystem::path userPresetsDir() const;
+    std::filesystem::path logsDir() const;
 
     void render();
     void renderHeader();
@@ -107,18 +124,31 @@ private:
     void renderFooter(const std::string& helpText, const std::string& controlsText);
     void renderSetupWizard();
     void renderFileBrowser();
+    void renderDirBrowser();
     void renderGeneratingOverlay();
     void renderMessageModal();
     void renderConfirmQuit();
+    void renderConfirmUninstall();
 
     std::filesystem::path appRoot_;
     std::filesystem::path phpBin_;
-    std::string versionStr_ = "0.1.0-alpha.1";
+    std::filesystem::path logFile_;
+    std::string versionStr_ = "0.2.0-alpha.5";
+    std::string platform_;
+    bool allowUninstall_ = false;
+    bool uninstallRequested_ = false;
+    int uninstallCursor_ = 1;
+    bool backupPresetsOnUninstall_ = true;
+    int customPresetCount_ = 0;
+    bool bootConfirmed_ = false;
 
     SDL_Window* window_ = nullptr;
     SDL_Renderer* renderer_ = nullptr;
     SDL_GameController* controller_ = nullptr;
+    SDL_Joystick* fallbackJoy_ = nullptr;
     AlttpTheme theme_;
+
+    std::vector<StorageRoot> storageRoots_;
 
     AppConfig config_;
     bool romValid_ = false;
@@ -140,31 +170,39 @@ private:
     int stagingCursor_ = 0;
     int stagingScroll_ = 0;
     std::string nextBatchName_ = "batch01";
+    BatchFolderStatus batchFolderStatus_;
 
     // Presets list
     std::vector<PresetInfo> presets_;
     int presetCursor_ = 0;
+    int presetListStartIdx_ = 0;
     std::vector<std::filesystem::path> availableSprites_;
 
-    // Setup wizard & file browser state
+    // Setup wizard & file/directory browser state
     int setupCursor_ = 0;
     std::filesystem::path browserDir_;
     std::vector<DirEntry> browserEntries_;
     int browserCursor_ = 0;
     int browserScroll_ = 0;
+    OverlayMode dirBrowserReturnOverlay_ = OverlayMode::None;
     std::string setupError_;
+    std::string setupActualMd5_;
 
-    // Async PHP batch runner
+    // Async PHP batch runner & live patch log scroll state
     GeneratorRunner runner_;
+    int patchLogScroll_ = 0;
+    bool patchLogAutoScroll_ = true;
 
     // Modal state
     std::string modalTitle_;
     std::string modalBody_;
     bool modalIsError_ = false;
 
-    // Joystick axis deadzone latch
+    // Joystick axis & trigger deadzone latches
     int lastAxisX_ = 0;
     int lastAxisY_ = 0;
+    bool lastTrigL_ = false;
+    bool lastTrigR_ = false;
 };
 
 }  // namespace alttpr

@@ -8,6 +8,7 @@ declare(strict_types=1);
 
 namespace AlttprPortable\Tests;
 
+use AlttprPortable\Config\SeedConfigMapper;
 use AlttprPortable\Patch\BpsPatcher;
 use AlttprPortable\Spoiler\SpoilerFormatter;
 use PHPUnit\Framework\TestCase;
@@ -86,6 +87,7 @@ final class BackendIntegrationTest extends TestCase
             'spoilers' => 'on',
             'enemizer' => ['boss_shuffle' => 'full'],
             'pool_tweaks' => ['quarter_magic' => true],
+            'custom' => ['item.Goal.Required' => 20],
             'eq' => ['PegasusBoots'],
             'cosmetics' => ['heart_color' => 'green', 'menu_speed' => 'instant', 'quickswap' => true],
         ];
@@ -110,6 +112,23 @@ final class BackendIntegrationTest extends TestCase
             exec($cmd, $outLines, $exitCode);
             $this->assertSame(0, $exitCode, "generate.php failed ({$fmt}): " . implode("\n", $outLines));
 
+            $sawStepOk = false;
+            $sawBatchCompleteMetrics = false;
+            foreach ($outLines as $line) {
+                $ev = json_decode($line, true);
+                if (!is_array($ev)) {
+                    continue;
+                }
+                if (($ev['event'] ?? '') === 'step' && ($ev['status'] ?? '') === 'ok' && isset($ev['peak_mem_mb'])) {
+                    $sawStepOk = true;
+                }
+                if (($ev['event'] ?? '') === 'batch_complete' && isset($ev['elapsed_ms'], $ev['peak_mem_mb'])) {
+                    $sawBatchCompleteMetrics = true;
+                }
+            }
+            $this->assertTrue($sawStepOk, 'Expected live step events with memory telemetry');
+            $this->assertTrue($sawBatchCompleteMetrics, 'Expected batch_complete telemetry');
+
             $sfcs = glob($stageDir . '/*.sfc') ?: [];
             $txts = glob($stageDir . '/*.txt') ?: [];
             $this->assertCount(2, $sfcs);
@@ -117,6 +136,9 @@ final class BackendIntegrationTest extends TestCase
 
             foreach ($sfcs as $sfc) {
                 $this->assertSame(2 * 1024 * 1024, filesize($sfc));
+                $sfcBytes = (string) file_get_contents($sfc);
+                $goalRequired = unpack('v', substr($sfcBytes, 0x180167, 2))[1];
+                $this->assertSame(0, $goalRequired, 'Ganon ROM must have goal required count 0 (no Triforce HUD)');
                 $stem = basename($sfc, '.sfc');
                 $this->assertMatchesRegularExpression('/^alttpr - NoGlitches-open-ganon_[A-Za-z0-9]{10}$/', $stem);
                 $txtFile = $stageDir . '/' . $stem . '.txt';
@@ -136,5 +158,25 @@ final class BackendIntegrationTest extends TestCase
             }
             $outLines = [];
         }
+    }
+
+    public function testGoalRequiredCountOnlyActiveForTriforceGoals(): void
+    {
+        $ganonBuilt = SeedConfigMapper::buildWorld([
+            'mode' => 'open',
+            'goal' => 'ganon',
+            'custom' => ['item.Goal.Required' => 20],
+            'pool_tweaks' => ['triforce_pieces_total' => 30],
+        ]);
+        $this->assertSame(0, $ganonBuilt['world']->config('item.Goal.Required'));
+
+        $tfBuilt = SeedConfigMapper::buildWorld([
+            'mode' => 'open',
+            'goal' => 'triforce-hunt',
+            'custom' => ['item.Goal.Required' => 20],
+            'pool_tweaks' => ['triforce_pieces_total' => 30],
+        ]);
+        $this->assertSame(20, $tfBuilt['world']->config('item.Goal.Required'));
+        $this->assertSame(30, $tfBuilt['world']->config('item.count.TriforcePiece'));
     }
 }

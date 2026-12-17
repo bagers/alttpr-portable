@@ -4,9 +4,10 @@
 #pragma once
 
 #include <SDL2/SDL.h>
-#include <SDL2/SDL_ttf.h>
 
+#include <array>
 #include <filesystem>
+#include <memory>
 #include <string>
 
 namespace alttpr {
@@ -28,6 +29,24 @@ struct ThemeColors {
     static constexpr SDL_Color kShadow        = {6, 10, 28, 255};     // Text drop shadow
 };
 
+struct BakedGlyph {
+    int x0 = 0, y0 = 0, w = 0, h = 0;  // Atlas rectangle
+    int xOff = 0, yOff = 0;            // Offset from pen/baseline
+    int xAdvance = 0;                  // Horizontal advance in px
+};
+
+struct BakedFont {
+    static constexpr int kFirstChar = 32;
+    static constexpr int kNumChars = 95;  // ASCII 32..126
+
+    SDL_Texture* atlas = nullptr;
+    int ascent = 0;
+    int lineHeight = 0;
+    std::array<BakedGlyph, kNumChars> glyphs{};
+
+    int measureWidth(const std::string& text) const;
+};
+
 class AlttpTheme {
 public:
     static constexpr int kWidth = 640;
@@ -46,27 +65,29 @@ public:
     void drawRightArrow(int x, int y, int size = 10, SDL_Color col = ThemeColors::kBorderGold);
     void drawHeart(int cx, int cy, SDL_Color col = ThemeColors::kRedAlert);
 
-    void drawText(const std::string& text, int x, int y, TTF_Font* font, SDL_Color col, bool shadow = true);
-    void drawTextCentered(const std::string& text, int cx, int y, TTF_Font* font, SDL_Color col, bool shadow = true);
-    void drawTextRight(const std::string& text, int rightX, int y, TTF_Font* font, SDL_Color col, bool shadow = true);
-    void drawTextClipped(const std::string& text, int x, int y, int maxW, TTF_Font* font, SDL_Color col, bool shadow = true);
+    void drawText(const std::string& text, int x, int y, const BakedFont* font, SDL_Color col, bool shadow = true);
+    void drawTextCentered(const std::string& text, int cx, int y, const BakedFont* font, SDL_Color col, bool shadow = true);
+    void drawTextRight(const std::string& text, int rightX, int y, const BakedFont* font, SDL_Color col, bool shadow = true);
+    void drawTextClipped(const std::string& text, int x, int y, int maxW, const BakedFont* font, SDL_Color col, bool shadow = true);
 
     void drawToggleBadge(int rightX, int y, bool value);
     void drawProgressBar(int x, int y, int w, int h, int pct);
 
-    TTF_Font* fontTitle() const { return fontTitle_; }
-    TTF_Font* fontBody() const { return fontBody_; }
-    TTF_Font* fontSmall() const { return fontSmall_; }
-    TTF_Font* fontMono() const { return fontMono_; }
+    const BakedFont* fontTitle() const { return fontTitle_.get(); }
+    const BakedFont* fontBody() const { return fontBody_.get(); }
+    const BakedFont* fontSmall() const { return fontSmall_.get(); }
+    const BakedFont* fontMono() const { return fontMono_.get(); }
 
 private:
     void fillTriangle(int x0, int y0, int x1, int y1, int x2, int y2, SDL_Color col);
+    void drawTextPass(const std::string& text, int x, int y, const BakedFont* font, SDL_Color col);
+    std::unique_ptr<BakedFont> bakeFont(const std::filesystem::path& ttfPath, float ptSize);
 
     SDL_Renderer* renderer_ = nullptr;
-    TTF_Font* fontTitle_ = nullptr;
-    TTF_Font* fontBody_ = nullptr;
-    TTF_Font* fontSmall_ = nullptr;
-    TTF_Font* fontMono_ = nullptr;
+    std::unique_ptr<BakedFont> fontTitle_;
+    std::unique_ptr<BakedFont> fontBody_;
+    std::unique_ptr<BakedFont> fontSmall_;
+    std::unique_ptr<BakedFont> fontMono_;
 };
 
 }  // namespace alttpr

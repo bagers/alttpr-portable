@@ -1,0 +1,33 @@
+{
+  "version": 3,
+  "name": "alttprportable.zip",
+  "items": [
+    "ALTTPR Portable - PM.sh",
+    "alttprportable"
+  ],
+  "items_opt": [],
+  "attr": {
+    "title": "ALTTPR Portable - PM",
+    "porter": [
+      "Bagers"
+    ],
+    "desc": "Offline, handheld-native A Link to the Past Randomizer batch ROM generator with a classic SNES UI, Morphe-style live patch output, full customizer options, pure-PHP Boss Shuffle, and multi-batch staging. Requires a legally obtained unheadered Japanese v1.0 ALttP ROM (MD5: 03a63945398191337e896e5771f77173).",
+    "desc_md": null,
+    "inst": "Ready to run! On first launch, select your storage root / output folder and browse to your legally obtained, unheadered Japanese v1.0 A Link to the Past ROM (MD5: 03a63945398191337e896e5771f77173). No Nintendo ROMs or copyrighted assets are included.",
+    "inst_md": null,
+    "genres": [
+      "other"
+    ],
+    "image": null,
+    "rtr": true,
+    "exp": false,
+    "runtime": [],
+    "reqs": [
+      "!lowres"
+    ],
+    "arch": [
+      "aarch64"
+    ],
+    "min_glibc": "2.17"
+  }
+}

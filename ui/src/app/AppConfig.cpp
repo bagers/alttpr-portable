@@ -260,6 +260,9 @@ SeedSettings SeedSettings::fromJson(const nlohmann::json& j) {
     s.weapons = getStr("weapons", s.weapons);
     s.hints = getStr("hints", s.hints);
     s.spoilers = getStr("spoilers", s.spoilers);
+    if (s.spoilers == "generate" || (s.spoilers != "on" && s.spoilers != "off" && s.spoilers != "mystery")) {
+        s.spoilers = "on";
+    }
     s.tournament = getBool("tournament", s.tournament);
     s.allowQuickswap = getBool("allow_quickswap", s.allowQuickswap);
     s.pseudoboots = getBool("pseudoboots", s.pseudoboots);
@@ -362,10 +365,17 @@ bool AppConfig::load(const std::filesystem::path& path) {
         nlohmann::json j = nlohmann::json::parse(ifs);
         if (j.contains("storage_card") && j["storage_card"].is_string()) storageCard = j["storage_card"].get<std::string>();
         if (j.contains("base_rom_path") && j["base_rom_path"].is_string()) baseRomPath = j["base_rom_path"].get<std::string>();
+        if (j.contains("output_dir") && j["output_dir"].is_string()) outputDir = j["output_dir"].get<std::string>();
         if (j.contains("output_subpath") && j["output_subpath"].is_string()) outputSubpath = j["output_subpath"].get<std::string>();
         if (j.contains("spoiler_format") && j["spoiler_format"].is_string()) spoilerFormat = j["spoiler_format"].get<std::string>();
+        if (j.contains("batch_folder_padding") && j["batch_folder_padding"].is_string()) {
+            std::string p = j["batch_folder_padding"].get<std::string>();
+            if (p == "auto" || p == "padded" || p == "unpadded") batchFolderPadding = p;
+        }
         if (j.contains("zero_pad_files") && j["zero_pad_files"].is_boolean()) zeroPadFiles = j["zero_pad_files"].get<bool>();
         if (j.contains("swap_face_buttons") && j["swap_face_buttons"].is_boolean()) swapFaceButtons = j["swap_face_buttons"].get<bool>();
+        if (j.contains("save_logs") && j["save_logs"].is_boolean()) saveLogs = j["save_logs"].get<bool>();
+        if (j.contains("detailed_patch_view") && j["detailed_patch_view"].is_boolean()) detailedPatchView = j["detailed_patch_view"].get<bool>();
         if (j.contains("batch_count") && j["batch_count"].is_number_integer()) batchCount = std::clamp(j["batch_count"].get<int>(), 1, 25);
         if (j.contains("active_preset_name") && j["active_preset_name"].is_string()) activePresetName = j["active_preset_name"].get<std::string>();
         if (j.contains("seed") && j["seed"].is_object()) seed = SeedSettings::fromJson(j["seed"]);
@@ -383,10 +393,14 @@ bool AppConfig::save(const std::filesystem::path& path) const {
     nlohmann::json j;
     j["storage_card"] = storageCard;
     j["base_rom_path"] = baseRomPath;
+    j["output_dir"] = outputDir;
     j["output_subpath"] = outputSubpath;
     j["spoiler_format"] = spoilerFormat;
+    j["batch_folder_padding"] = batchFolderPadding;
     j["zero_pad_files"] = zeroPadFiles;
     j["swap_face_buttons"] = swapFaceButtons;
+    j["save_logs"] = saveLogs;
+    j["detailed_patch_view"] = detailedPatchView;
     j["batch_count"] = batchCount;
     j["active_preset_name"] = activePresetName;
     j["seed"] = seed.toJson(activePresetName);

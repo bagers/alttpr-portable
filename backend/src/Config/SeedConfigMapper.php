@@ -217,6 +217,11 @@ final class SeedConfigMapper
             $totalPieces = max($reqPieces, (int) ($cfg['pool_tweaks']['triforce_pieces_total'] ?? 30));
             $customData['item.Goal.Required'] = $reqPieces;
             $customData['item.count.TriforcePiece'] = $totalPieces;
+        } else {
+            // Ensure non-Triforce goals (ganon, fast_ganon, dungeons, pedestal) do not
+            // inherit the default 20 and accidentally activate the Triforce HUD counter.
+            $customData['item.Goal.Required'] = 0;
+            unset($customData['item.count.TriforcePiece']);
         }
 
         // Determine if any custom item count override requires custom difficulty mode

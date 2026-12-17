@@ -3,12 +3,20 @@
 
 #pragma once
 
+#include <chrono>
 #include <filesystem>
 #include <string>
 #include <sys/types.h>
 #include <vector>
 
 namespace alttpr {
+
+struct PatchStepEntry {
+    std::string id;
+    std::string status;  // "running", "ok", "error"
+    std::string label;
+    int elapsedMs = -1;
+};
 
 struct GenerationProgress {
     bool running = false;
@@ -24,6 +32,11 @@ struct GenerationProgress {
     std::vector<std::string> lastIcons;
     std::string error;
     int completedSeeds = 0;
+    std::vector<PatchStepEntry> steps;
+    double memMb = 0.0;
+    double peakMemMb = 0.0;
+    int totalElapsedMs = 0;
+    std::chrono::steady_clock::time_point startedAt{};
 };
 
 class GeneratorRunner {

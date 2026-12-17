@@ -22,27 +22,32 @@ This project incorporates and bundles the following open-source components, each
 - **Copyright:** Copyright (c) Zarby89, Sosuke3, and contributors
 - **Usage:** Pure-PHP Boss Shuffle ROM patcher (`backend/src/BossShuffle/`) derived from `EnemizerLibrary/BossRandomizer` and `enemizerBasePatch.json`.
 
-## 4. SDL2 & SDL2_ttf
+## 4. SDL2
 - **Upstream:** https://www.libsdl.org/
 - **License:** zlib License
-- **Usage:** Native 640×480 framebuffer rendering and gamepad input handling.
+- **Usage:** Native handheld/desktop rendering and gamepad input handling.
 
-## 5. nlohmann/json
+## 5. stb_truetype (`nothings/stb`)
+- **Upstream:** https://github.com/nothings/stb
+- **License:** Public Domain / MIT License (dual-licensed)
+- **Usage:** Zero-dependency TrueType font rasterization (eliminating `SDL2_ttf` / `freetype` / `harfbuzz` runtime dependencies across handheld firmwares).
+
+## 6. nlohmann/json
 - **Upstream:** https://github.com/nlohmann/json
 - **License:** MIT License
 - **Copyright:** Copyright (c) 2013-2026 Niels Lohmann
 - **Usage:** JSON configuration, preset serialization, and UI-to-backend IPC.
 
-## 6. PHP CLI Runtime (Standalone Bundled Subprocess)
+## 7. PHP CLI Runtime (Standalone Bundled Subprocess)
 - **Upstream:** https://www.php.net/ (built via [`static-php-cli`](https://github.com/crazywhalecc/static-php-cli), MIT License)
 - **License:** PHP License, version 3.01 (https://www.php.net/license/3_01.txt)
 - **Usage:** Executed strictly as an unmodified, standalone external CLI binary via OS subprocess (`exec`) ("mere aggregation"). Not linked into the GPLv3 frontend binary.
 
-## 7. GNU FreeFont (`FreeSansBold.ttf`, `FreeMonoBold.ttf`)
+## 8. GNU FreeFont (`FreeSansBold.ttf`, `FreeMonoBold.ttf`)
 - **Upstream:** https://www.gnu.org/software/freefont/
 - **License:** GNU GPL v3.0 or later with font embedding exception
 - **Usage:** Crisp 640×480 handheld UI typography.
 
-## 8. Nintendo / Game Assets Notice
+## 9. Nintendo / Game Assets Notice
 - **No copyrighted ROMs, game graphics, music, or Nintendo intellectual property are distributed with this project.**
 - Users must supply their own legally obtained, unheadered Japanese v1.0 *The Legend of Zelda: A Link to the Past* ROM (`MD5: 03a63945398191337e896e5771f77173`).

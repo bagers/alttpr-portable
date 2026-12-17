@@ -137,12 +137,16 @@ struct SeedSettings {
 };
 
 struct AppConfig {
-    std::string storageCard = "sd2";                  // "sd2" (/mnt/sdcard) or "sd1" (/mnt/mmc)
+    std::string storageCard = "sd2";                  // Legacy storage root ID ("sd2", "sd1", "roms", etc.)
     std::string baseRomPath;                          // Verified JP 1.0 .sfc path
+    std::string outputDir;                            // Explicit output folder (empty = auto-detect firmware ROM root)
     std::string outputSubpath = "ROMS/Zelda Randomizer";
     std::string spoilerFormat = "readable";           // "readable" or "json"
+    std::string batchFolderPadding = "auto";          // "auto" (padded unless legacy unpadded detected), "padded", "unpadded"
     bool zeroPadFiles = false;                        // Default false = exact 1_, 2_, ..., 10_
-    bool swapFaceButtons = false;                     // Default false = Nintendo East=A(Confirm), South=B(Back)
+    bool swapFaceButtons = false;                     // Default false = matches system/PortMaster gamecontrollerdb
+    bool saveLogs = true;                             // Default true = keep last 3 boot logs; false = delete after UI boots
+    bool detailedPatchView = true;                    // Default true = Morphe-style live patch checklist; false = Compact bar
     int batchCount = 3;                               // 1..25
     std::string activePresetName = "Open Standard";
     SeedSettings seed;

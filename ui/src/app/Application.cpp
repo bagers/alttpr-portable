@@ -5,8 +5,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
 #include <fstream>
+#include <iostream>
 #include <sstream>
+#include <unistd.h>
 
 namespace alttpr {
 
@@ -80,7 +85,7 @@ const std::vector<std::pair<std::string, const char*>> kHints = {
     {"on", "On"}, {"off", "Off"}
 };
 const std::vector<std::pair<std::string, const char*>> kSpoilers = {
-    {"on", "On (Save .txt)"}, {"off", "Off"}, {"generate", "On Generate"}, {"mystery", "Mystery"}
+    {"on", "On"}, {"off", "Off"}, {"mystery", "Mystery"}
 };
 const std::vector<std::pair<std::string, const char*>> kHeartSpeed = {
     {"off", "Off"}, {"quarter", "Quarter"}, {"half", "Half"}, {"normal", "Normal"}, {"double", "Double"}
@@ -127,8 +132,12 @@ const char* bottleLong(int lvl) {
 
 }  // namespace
 
-Application::Application(std::filesystem::path appRoot, std::filesystem::path phpBin)
-    : appRoot_(std::move(appRoot)), phpBin_(std::move(phpBin)) {
+Application::Application(std::filesystem::path appRoot,
+                         std::filesystem::path phpBin,
+                         std::filesystem::path logFile)
+    : appRoot_(std::move(appRoot)),
+      phpBin_(std::move(phpBin)),
+      logFile_(std::move(logFile)) {
     std::ifstream vf(appRoot_ / "VERSION");
     if (vf) {
         std::string v;
@@ -154,49 +163,182 @@ std::filesystem::path Application::userPresetsDir() const {
     return appRoot_ / "data" / "presets";
 }
 
+std::filesystem::path Application::logsDir() const {
+    return appRoot_ / "data" / "logs";
+}
+
+void Application::silenceAndDeleteCurrentLog() {
+    std::cout.flush();
+    std::cerr.flush();
+    if (!logFile_.empty()) {
+        int devNull = ::open("/dev/null", O_WRONLY);
+        if (devNull >= 0) {
+            ::dup2(devNull, STDOUT_FILENO);
+            ::dup2(devNull, STDERR_FILENO);
+            ::close(devNull);
+        }
+        std::error_code ec;
+        std::filesystem::remove(logFile_, ec);
+    }
+}
+
+void Application::clearSavedLogs() {
+    silenceAndDeleteCurrentLog();
+    std::error_code ec;
+    if (std::filesystem::is_directory(logsDir(), ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(logsDir(), ec)) {
+            if (entry.is_regular_file(ec) && entry.path().extension() == ".log") {
+                std::filesystem::remove(entry.path(), ec);
+            }
+        }
+    }
+    // Also clean up legacy single log file if present
+    std::filesystem::remove(appRoot_ / "data" / "last_run.log", ec);
+}
+
+const StorageRoot* Application::activeStorageRoot() const {
+    if (storageRoots_.empty()) return nullptr;
+    for (const auto& r : storageRoots_) {
+        if (r.id == config_.storageCard) return &r;
+    }
+    return &storageRoots_.front();
+}
+
+void Application::cycleStorageRoot(int delta) {
+    if (storageRoots_.empty()) return;
+    int idx = 0;
+    for (int i = 0; i < static_cast<int>(storageRoots_.size()); ++i) {
+        if (storageRoots_[i].id == config_.storageCard) {
+            idx = i;
+            break;
+        }
+    }
+    int n = static_cast<int>(storageRoots_.size());
+    idx = (idx + (delta >= 0 ? 1 : -1) + n) % n;
+    config_.storageCard = storageRoots_[idx].id;
+    config_.outputDir = (storageRoots_[idx].romsPath / "Zelda Randomizer").string();
+}
+
 std::filesystem::path Application::outputBaseDir() const {
+    if (!config_.outputDir.empty()) {
+        return std::filesystem::path(config_.outputDir);
+    }
+    if (const StorageRoot* root = activeStorageRoot()) {
+        return root->romsPath / "Zelda Randomizer";
+    }
     return StorageManager::cardRoot(config_.storageCard) / config_.outputSubpath;
 }
 
 bool Application::init() {
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK) != 0) {
-        return false;
+    if (const char* envPlat = std::getenv("ALTTPR_PLATFORM"); envPlat && envPlat[0] != '\0') {
+        platform_ = envPlat;
     }
-    if (TTF_Init() != 0) {
+    if (const char* envUninst = std::getenv("ALTTPR_ALLOW_UNINSTALL"); envUninst && std::string(envUninst) == "1") {
+        allowUninstall_ = true;
+    }
+
+    std::cerr << "[ALTTPR] Starting v" << versionStr_
+              << " (platform=" << (platform_.empty() ? "generic" : platform_)
+              << ", appRoot=" << appRoot_.string()
+              << ", phpBin=" << phpBin_.string() << ")\n";
+
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK) != 0) {
+        std::cerr << "[ALTTPR] SDL_Init failed: " << SDL_GetError() << "\n";
         return false;
     }
 
+    const char* vidDriver = SDL_GetCurrentVideoDriver();
+    std::string drv = vidDriver ? vidDriver : "";
+    std::cerr << "[ALTTPR] SDL video driver: " << (drv.empty() ? "(null)" : drv) << "\n";
+
+    if (const char* gcEnv = std::getenv("SDL_GAMECONTROLLERCONFIG"); gcEnv && gcEnv[0] != '\0') {
+        std::cerr << "[ALTTPR] SDL_GAMECONTROLLERCONFIG present (" << std::strlen(gcEnv) << " bytes)\n";
+    }
+    if (const char* gcFile = std::getenv("SDL_GAMECONTROLLERCONFIG_FILE"); gcFile && gcFile[0] != '\0') {
+        int added = SDL_GameControllerAddMappingsFromFile(gcFile);
+        std::cerr << "[ALTTPR] GameControllerDB (" << gcFile << "): " << added << " mappings\n";
+    }
+
+    bool forceWindowed = false;
+    if (const char* envWin = std::getenv("ALTTPR_WINDOWED"); envWin && std::string(envWin) == "1") {
+        forceWindowed = true;
+    }
+    bool forceFullscreen = false;
+    if (const char* envFs = std::getenv("ALTTPR_FULLSCREEN"); envFs && std::string(envFs) == "1") {
+        forceFullscreen = true;
+    }
+    bool isHandheldDriver = (drv == "mali" || drv == "kmsdrm" || drv == "fbcon" || drv == "rpi" || drv == "evdev");
+    bool useFullscreen = !forceWindowed && (forceFullscreen || isHandheldDriver);
+
     SDL_ShowCursor(SDL_DISABLE);
+    Uint32 winFlags = useFullscreen
+        ? (SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN_DESKTOP)
+        : (SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE);
     window_ = SDL_CreateWindow(
         "ALTTPR Portable",
         SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED,
         AlttpTheme::kWidth,
         AlttpTheme::kHeight,
-        SDL_WINDOW_SHOWN);
+        winFlags);
     if (!window_) {
+        std::cerr << "[ALTTPR] SDL_CreateWindow failed: " << SDL_GetError() << "\n";
         return false;
     }
 
+    int winW = 0, winH = 0;
+    SDL_GetWindowSize(window_, &winW, &winH);
+    std::cerr << "[ALTTPR] Window: " << winW << "x" << winH
+              << (useFullscreen ? " (fullscreen desktop)" : " (windowed)") << "\n";
+
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
     renderer_ = SDL_CreateRenderer(window_, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!renderer_) {
+        std::cerr << "[ALTTPR] Accelerated renderer failed (" << SDL_GetError() << "), trying software\n";
         renderer_ = SDL_CreateRenderer(window_, -1, SDL_RENDERER_SOFTWARE);
     }
     if (!renderer_) {
+        std::cerr << "[ALTTPR] SDL_CreateRenderer failed: " << SDL_GetError() << "\n";
         return false;
+    }
+    SDL_RendererInfo rinfo{};
+    if (SDL_GetRendererInfo(renderer_, &rinfo) == 0) {
+        std::cerr << "[ALTTPR] Renderer: " << (rinfo.name ? rinfo.name : "(unknown)") << "\n";
     }
     SDL_RenderSetLogicalSize(renderer_, AlttpTheme::kWidth, AlttpTheme::kHeight);
 
     if (!theme_.init(renderer_, appRoot_ / "assets")) {
+        std::cerr << "[ALTTPR] Theme/font initialization failed\n";
         return false;
     }
 
     for (int i = 0; i < SDL_NumJoysticks(); ++i) {
         if (SDL_IsGameController(i)) {
             controller_ = SDL_GameControllerOpen(i);
-            if (controller_) break;
+            if (controller_) {
+                const char* cname = SDL_GameControllerName(controller_);
+                std::cerr << "[ALTTPR] Gamepad opened: " << (cname ? cname : "(unnamed)") << "\n";
+                break;
+            }
         }
     }
+    if (!controller_ && SDL_NumJoysticks() > 0) {
+        fallbackJoy_ = SDL_JoystickOpen(0);
+        if (fallbackJoy_) {
+            const char* jname = SDL_JoystickName(fallbackJoy_);
+            std::cerr << "[ALTTPR] Fallback raw joystick opened: " << (jname ? jname : "(unnamed)") << "\n";
+        }
+    }
+    if (!controller_ && !fallbackJoy_) {
+        std::cerr << "[ALTTPR] No GameController opened at startup (joysticks=" << SDL_NumJoysticks() << ")\n";
+    }
+
+    storageRoots_ = StorageManager::detectStorageRoots();
+    std::cerr << "[ALTTPR] Detected " << storageRoots_.size() << " storage root(s):";
+    for (const auto& r : storageRoots_) {
+        std::cerr << " [" << r.id << "=" << r.romsPath.string() << "]";
+    }
+    std::cerr << "\n";
 
     std::error_code ec;
     std::filesystem::create_directories(stagingDir(), ec);
@@ -213,13 +355,36 @@ bool Application::init() {
         std::sort(availableSprites_.begin(), availableSprites_.end());
     }
 
-    config_.load(configPath());
+    bool loadedCfg = config_.load(configPath());
+    if (!storageRoots_.empty()) {
+        bool rootMatched = false;
+        for (const auto& r : storageRoots_) {
+            if (r.id == config_.storageCard) {
+                rootMatched = true;
+                break;
+            }
+        }
+        if (!rootMatched) {
+            config_.storageCard = storageRoots_.front().id;
+        }
+        if (config_.outputDir.empty()) {
+            // Preserve legacy muOS storageCard + outputSubpath if already configured on disk
+            if (loadedCfg && !config_.outputSubpath.empty() &&
+                std::filesystem::is_directory(StorageManager::cardRoot(config_.storageCard), ec)) {
+                config_.outputDir = (StorageManager::cardRoot(config_.storageCard) / config_.outputSubpath).string();
+            } else if (const StorageRoot* r = activeStorageRoot()) {
+                config_.outputDir = (r->romsPath / "Zelda Randomizer").string();
+            }
+        }
+    }
+
     auto romCheck = StorageManager::validateJp10Rom(config_.baseRomPath);
     romValid_ = romCheck.valid;
     if (!romValid_) {
         overlay_ = OverlayMode::SetupWizard;
         setupCursor_ = 0;
         setupError_ = config_.baseRomPath.empty() ? "" : romCheck.reason;
+        setupActualMd5_ = romCheck.md5;
     }
 
     refreshStaging();
@@ -230,10 +395,16 @@ bool Application::init() {
 
 void Application::shutdown() {
     runner_.cancel();
-    saveAppConfig();
+    if (!uninstallRequested_) {
+        saveAppConfig();
+    }
     if (controller_) {
         SDL_GameControllerClose(controller_);
         controller_ = nullptr;
+    }
+    if (fallbackJoy_) {
+        SDL_JoystickClose(fallbackJoy_);
+        fallbackJoy_ = nullptr;
     }
     theme_.shutdown();
     if (renderer_) {
@@ -244,7 +415,6 @@ void Application::shutdown() {
         SDL_DestroyWindow(window_);
         window_ = nullptr;
     }
-    TTF_Quit();
     SDL_Quit();
 }
 
@@ -254,7 +424,8 @@ void Application::saveAppConfig() {
 
 void Application::refreshStaging() {
     stagedList_ = StorageManager::listStagedRoms(stagingDir());
-    nextBatchName_ = StorageManager::detectNextBatchName(outputBaseDir());
+    batchFolderStatus_ = StorageManager::inspectBatchFolders(outputBaseDir());
+    nextBatchName_ = StorageManager::detectNextBatchName(outputBaseDir(), config_.batchFolderPadding);
     if (stagingCursor_ >= static_cast<int>(stagedList_.size())) {
         stagingCursor_ = std::max(0, static_cast<int>(stagedList_.size()) - 1);
     }
@@ -291,6 +462,8 @@ void Application::startBatchGeneration() {
     }
 
     overlay_ = OverlayMode::Generating;
+    patchLogScroll_ = 0;
+    patchLogAutoScroll_ = true;
     runner_.start(
         phpBin_,
         appRoot_ / "backend" / "generate.php",
@@ -308,7 +481,8 @@ void Application::runFinalizeStaging() {
         return;
     }
 
-    auto res = StorageManager::finalizeStaging(stagingDir(), outputBaseDir(), config_.zeroPadFiles);
+    auto res = StorageManager::finalizeStaging(
+        stagingDir(), outputBaseDir(), config_.zeroPadFiles, config_.batchFolderPadding);
     refreshStaging();
     if (!res.success) {
         showMessage("Finalize Failed", res.error, true);
@@ -387,7 +561,29 @@ void Application::rebuildCurrentTabOptions() {
             addCycle("Glitches Required", "Logic ruleset: None, Overworld Glitches, Hybrid Major, Major, or No Logic.",
                      s.glitches, kGlitches);
             addCycle("Hints", "Enable or disable telepathic tile hints.", s.hints, kHints);
-            addCycle("Spoilers (.txt)", "Save paired .txt spoiler/hint file alongside each generated ROM.", s.spoilers, kSpoilers);
+            {
+                OptionItem sp;
+                sp.label = "Spoilers (.txt)";
+                sp.getValue = [this]() -> std::string {
+                    const std::string fmtShort = (config_.spoilerFormat == "json") ? "JSON .txt" : "Readable .txt";
+                    if (config_.seed.spoilers == "off") return "Off";
+                    if (config_.seed.spoilers == "mystery") return "Mystery (" + fmtShort + ")";
+                    return "On (" + fmtShort + ")";
+                };
+                sp.getHelp = [this]() -> std::string {
+                    const std::string fmt = (config_.spoilerFormat == "json") ? "ALTTPR JSON" : "Readable Text";
+                    if (config_.seed.spoilers == "off") {
+                        return "No .txt spoiler saved (APP format: " + fmt + "; change in APP tab).";
+                    }
+                    if (config_.seed.spoilers == "mystery") {
+                        return "Masks ROM info + saves .txt (APP: " + fmt + "; meta-only if Race ROM ON).";
+                    }
+                    return "Saves paired .txt spoiler (APP format: " + fmt + "). Change in APP tab.";
+                };
+                sp.adjust = [&s](int d) { cycleVec(s.spoilers, kSpoilers, d); };
+                sp.activate = [&s]() { cycleVec(s.spoilers, kSpoilers, +1); };
+                tabOptions_.push_back(std::move(sp));
+            }
             addToggle("Race ROM (Tournament)", "Hides spoiler playthrough & applies tournament ROM rummaging.", s.tournament);
             addToggle("Allow Quickswap", "Allows L/R item quickswap even in Race ROM mode.", s.allowQuickswap);
             {
@@ -514,25 +710,123 @@ void Application::rebuildCurrentTabOptions() {
             }
             {
                 OptionItem sd;
-                sd.label = "Target Storage Card";
-                sd.help = "Where ROMS/Zelda Randomizer/batch## is written: SD2 (/mnt/sdcard) or SD1 (/mnt/mmc).";
-                sd.getValue = [this]() {
-                    return config_.storageCard == "sd1" ? "SD1 (/mnt/mmc)" : "SD2 (/mnt/sdcard)";
+                sd.label = "Storage Root";
+                sd.getHelp = [this]() {
+                    return "Auto-detected ROM root (cycles mounted cards/firmwares). Output: " + outputBaseDir().string();
                 };
-                sd.adjust = [this](int) {
-                    config_.storageCard = (config_.storageCard == "sd1") ? "sd2" : "sd1";
+                sd.getValue = [this]() -> std::string {
+                    if (const StorageRoot* r = activeStorageRoot()) return r->label;
+                    return config_.storageCard;
+                };
+                sd.adjust = [this](int d) {
+                    cycleStorageRoot(d);
                     refreshStaging();
                     saveAppConfig();
                 };
-                sd.activate = [sd]() { sd.adjust(+1); };
+                sd.activate = [this]() {
+                    cycleStorageRoot(+1);
+                    refreshStaging();
+                    saveAppConfig();
+                };
                 tabOptions_.push_back(std::move(sd));
             }
+            {
+                OptionItem od;
+                od.label = "Output Folder";
+                od.getHelp = [this]() {
+                    return "Batch destination: " + outputBaseDir().string() + " (Press A to browse folders).";
+                };
+                od.getValue = [this]() -> std::string {
+                    std::string p = outputBaseDir().string();
+                    if (p.size() > 26) {
+                        return "..." + p.substr(p.size() - 23);
+                    }
+                    return p;
+                };
+                od.activate = [this]() {
+                    openOutputDirBrowser(OverlayMode::None);
+                };
+                tabOptions_.push_back(std::move(od));
+            }
+            {
+                static const std::vector<std::pair<std::string, const char*>> kFolderPadModes = {
+                    {"auto", "Auto"}, {"padded", "Padded"}, {"unpadded", "Unpadded"}
+                };
+                OptionItem fp;
+                fp.label = "Zero-Pad Batch Folders";
+                fp.getValue = [this]() -> std::string {
+                    const auto& st = batchFolderStatus_;
+                    if (config_.batchFolderPadding == "padded") {
+                        return "Padded (" + st.nextPaddedName + ")";
+                    }
+                    if (config_.batchFolderPadding == "unpadded") {
+                        return "Unpadded (" + st.nextUnpaddedName + ")";
+                    }
+                    if (st.hasLegacyUnpadded) {
+                        return "Auto: Unpadded [Legacy!]";
+                    }
+                    return "Auto: Padded (" + st.nextPaddedName + ")";
+                };
+                fp.getHelp = [this]() -> std::string {
+                    const auto& st = batchFolderStatus_;
+                    if (config_.batchFolderPadding == "auto") {
+                        if (st.hasLegacyUnpadded) {
+                            return "NOTE: Legacy unpadded batch# folders detected -> using unpadded (" +
+                                   st.nextUnpaddedName + ").";
+                        }
+                        return "Auto: defaults to zero-padded (" + st.nextPaddedName +
+                               ") unless legacy batch1..9 dirs exist.";
+                    }
+                    if (config_.batchFolderPadding == "padded") {
+                        return st.hasLegacyUnpadded
+                            ? "Forced padded (" + st.nextPaddedName + "); NOTE: legacy unpadded batch# dirs exist."
+                            : "Always creates zero-padded folders (" + st.nextPaddedName + ").";
+                    }
+                    return "Always creates unpadded folders (" + st.nextUnpaddedName + ").";
+                };
+                fp.adjust = [this](int d) {
+                    cycleVec(config_.batchFolderPadding, kFolderPadModes, d);
+                    refreshStaging();
+                    saveAppConfig();
+                };
+                fp.activate = [this]() {
+                    cycleVec(config_.batchFolderPadding, kFolderPadModes, +1);
+                    refreshStaging();
+                    saveAppConfig();
+                };
+                tabOptions_.push_back(std::move(fp));
+            }
             addToggle("Zero-Pad 10+ ROM Prefixes",
-                      "OFF = exact 1_, 2_, ..., 10_ (matches your shell loop). ON = 01_..10_ for 10+ ROMs.",
+                      "OFF = 1_, 2_, ..., 10_ filenames. ON = 01_, 02_, ..., 10_ when staging 10+ ROMs.",
                       config_.zeroPadFiles, [this]() { saveAppConfig(); });
             addToggle("Swap A/B Face Buttons",
-                      "OFF = Classic Nintendo (East=A Confirm, South=B Back). ON = Modern Xbox layout.",
+                      "Swap A/B and X/Y face buttons relative to system/PortMaster controller layout.",
                       config_.swapFaceButtons, [this]() { saveAppConfig(); });
+            addToggle("Save Boot Logs (Last 3)",
+                      "ON = keep last 3 boot logs in data/logs/. OFF = log startup only, delete once UI boots.",
+                      config_.saveLogs, [this]() {
+                          saveAppConfig();
+                          if (!config_.saveLogs) {
+                              clearSavedLogs();
+                          }
+                      });
+            {
+                OptionItem pv;
+                pv.label = "Live Patch Output";
+                pv.help = "Detailed (Morphe-style live checklist, timing & RAM) vs. Compact progress bar. Press Y while patching to switch.";
+                pv.getValue = [this]() {
+                    return config_.detailedPatchView ? "Detailed (Morphe)" : "Compact";
+                };
+                pv.adjust = [this](int) {
+                    config_.detailedPatchView = !config_.detailedPatchView;
+                    saveAppConfig();
+                };
+                pv.activate = [this]() {
+                    config_.detailedPatchView = !config_.detailedPatchView;
+                    saveAppConfig();
+                };
+                tabOptions_.push_back(std::move(pv));
+            }
             {
                 OptionItem rom;
                 rom.label = "Base JP 1.0 ROM Setup";
@@ -542,8 +836,9 @@ void Application::rebuildCurrentTabOptions() {
                 rom.getValue = [this]() { return romValid_ ? "VERIFIED [Change]" : "MISSING [Setup]"; };
                 rom.activate = [this]() {
                     overlay_ = OverlayMode::SetupWizard;
-                    setupCursor_ = 1;
+                    setupCursor_ = 2;
                     setupError_.clear();
+                    setupActualMd5_.clear();
                 };
                 tabOptions_.push_back(std::move(rom));
             }
@@ -568,7 +863,25 @@ void Application::rebuildCurrentTabOptions() {
                 };
                 tabOptions_.push_back(std::move(sv));
             }
+            if (allowUninstall_) {
+                OptionItem un;
+                un.label = "[ UNINSTALL ALTTPR PORTABLE ]";
+                un.help = "Removes the muOS app folder (optional custom preset backup; finalized ROMs are kept safe).";
+                un.isAction = true;
+                un.activate = [this]() {
+                    refreshPresets();
+                    customPresetCount_ = 0;
+                    for (const auto& p : presets_) {
+                        if (!p.isBuiltIn) ++customPresetCount_;
+                    }
+                    backupPresetsOnUninstall_ = (customPresetCount_ > 0);
+                    uninstallCursor_ = 1;  // Default safely to Cancel
+                    overlay_ = OverlayMode::ConfirmUninstall;
+                };
+                tabOptions_.push_back(std::move(un));
+            }
             // Loaded preset entries
+            presetListStartIdx_ = static_cast<int>(tabOptions_.size());
             for (const auto& p : presets_) {
                 OptionItem pr;
                 pr.label = (p.isBuiltIn ? "Preset: " : "User: ") + p.name;
@@ -610,17 +923,26 @@ int Application::run() {
         }
 
         if (overlay_ == OverlayMode::Generating) {
+            bool wasRunning = runner_.status().running;
             runner_.poll();
-            const auto& st = runner_.status();
-            if (st.finished) {
+            if (wasRunning && runner_.status().finished) {
                 refreshStaging();
             }
         }
 
         render();
+        if (!bootConfirmed_) {
+            bootConfirmed_ = true;
+            if (!config_.saveLogs) {
+                silenceAndDeleteCurrentLog();
+            } else {
+                std::cerr << "[ALTTPR] First frame rendered; UI boot confirmed.\n";
+                std::cerr.flush();
+            }
+        }
         SDL_Delay(16);
     }
-    return 0;
+    return uninstallRequested_ ? kExitCodeUninstall : 0;
 }
 
 void Application::handleSdlEvent(const SDL_Event& ev) {
@@ -641,21 +963,18 @@ void Application::handleSdlEvent(const SDL_Event& ev) {
     }
 
     if (ev.type == SDL_CONTROLLERBUTTONDOWN) {
-        // Nintendo layout on RG35XX-H / muOS:
-        // Physical East (A printed) = SDL_CONTROLLER_BUTTON_B (Confirm)
-        // Physical South (B printed) = SDL_CONTROLLER_BUTTON_A (Back)
-        // Physical North (X printed) = SDL_CONTROLLER_BUTTON_Y (ActionX)
-        // Physical West (Y printed) = SDL_CONTROLLER_BUTTON_X (ActionY)
+        // Respects muOS gamecontrollerdb.txt (retro.txt maps East->A Confirm, South->B Back;
+        // modern.txt maps South->A Confirm, East->B Back). Optional in-app swap inverts A/B & X/Y.
         bool swap = config_.swapFaceButtons;
         switch (ev.cbutton.button) {
             case SDL_CONTROLLER_BUTTON_DPAD_UP:    dispatchAction(Action::Up); break;
             case SDL_CONTROLLER_BUTTON_DPAD_DOWN:  dispatchAction(Action::Down); break;
             case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  dispatchAction(Action::Left); break;
             case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: dispatchAction(Action::Right); break;
-            case SDL_CONTROLLER_BUTTON_B:          dispatchAction(swap ? Action::Back : Action::Confirm); break;
-            case SDL_CONTROLLER_BUTTON_A:          dispatchAction(swap ? Action::Confirm : Action::Back); break;
-            case SDL_CONTROLLER_BUTTON_Y:          dispatchAction(swap ? Action::ActionY : Action::ActionX); break;
-            case SDL_CONTROLLER_BUTTON_X:          dispatchAction(swap ? Action::ActionX : Action::ActionY); break;
+            case SDL_CONTROLLER_BUTTON_A:          dispatchAction(swap ? Action::Back : Action::Confirm); break;
+            case SDL_CONTROLLER_BUTTON_B:          dispatchAction(swap ? Action::Confirm : Action::Back); break;
+            case SDL_CONTROLLER_BUTTON_X:          dispatchAction(swap ? Action::ActionY : Action::ActionX); break;
+            case SDL_CONTROLLER_BUTTON_Y:          dispatchAction(swap ? Action::ActionX : Action::ActionY); break;
             case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:  dispatchAction(Action::TabPrev); break;
             case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: dispatchAction(Action::TabNext); break;
             case SDL_CONTROLLER_BUTTON_START:      dispatchAction(Action::Start); break;
@@ -675,10 +994,39 @@ void Application::handleSdlEvent(const SDL_Event& ev) {
             int dir = (ev.caxis.value < -kDead) ? -1 : ((ev.caxis.value > kDead) ? 1 : 0);
             if (dir != 0 && dir != lastAxisY_) dispatchAction(dir < 0 ? Action::Up : Action::Down);
             lastAxisY_ = dir;
-        } else if (ev.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT && ev.caxis.value > kDead) {
-            dispatchAction(Action::FastDec);
-        } else if (ev.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT && ev.caxis.value > kDead) {
-            dispatchAction(Action::FastInc);
+        } else if (ev.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT) {
+            bool pressed = (ev.caxis.value > kDead);
+            if (pressed && !lastTrigL_) dispatchAction(Action::FastDec);
+            lastTrigL_ = pressed;
+        } else if (ev.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
+            bool pressed = (ev.caxis.value > kDead);
+            if (pressed && !lastTrigR_) dispatchAction(Action::FastInc);
+            lastTrigR_ = pressed;
+        }
+        return;
+    }
+
+    // Raw joystick fallback for handheld controllers missing a GameControllerDB entry
+    if (!controller_ && ev.type == SDL_JOYHATMOTION) {
+        Uint8 v = ev.jhat.value;
+        if (v & SDL_HAT_UP) dispatchAction(Action::Up);
+        else if (v & SDL_HAT_DOWN) dispatchAction(Action::Down);
+        else if (v & SDL_HAT_LEFT) dispatchAction(Action::Left);
+        else if (v & SDL_HAT_RIGHT) dispatchAction(Action::Right);
+        return;
+    }
+    if (!controller_ && ev.type == SDL_JOYBUTTONDOWN) {
+        bool swap = config_.swapFaceButtons;
+        switch (ev.jbutton.button) {
+            case 0: dispatchAction(swap ? Action::Back : Action::Confirm); break;
+            case 1: dispatchAction(swap ? Action::Confirm : Action::Back); break;
+            case 2: dispatchAction(swap ? Action::ActionY : Action::ActionX); break;
+            case 3: dispatchAction(swap ? Action::ActionX : Action::ActionY); break;
+            case 4: dispatchAction(Action::TabPrev); break;
+            case 5: dispatchAction(Action::TabNext); break;
+            case 6: dispatchAction(Action::Select); break;
+            case 7: dispatchAction(Action::Start); break;
+            default: break;
         }
         return;
     }
@@ -725,11 +1073,17 @@ void Application::dispatchAction(Action act) {
                 overlay_ = OverlayMode::None;
             }
             return;
+        case OverlayMode::ConfirmUninstall:
+            handleUninstallAction(act);
+            return;
         case OverlayMode::SetupWizard:
             handleSetupAction(act);
             return;
         case OverlayMode::FileBrowser:
             handleBrowserAction(act);
+            return;
+        case OverlayMode::DirBrowser:
+            handleDirBrowserAction(act);
             return;
         case OverlayMode::Generating:
             handleGeneratingAction(act);
@@ -746,7 +1100,10 @@ void Application::dispatchAction(Action act) {
         listCursor_ = 0;
         listScroll_ = 0;
         if (activeTab_ == MainTab::Staging) refreshStaging();
-        if (activeTab_ == MainTab::AppPresets) refreshPresets();
+        if (activeTab_ == MainTab::AppPresets) {
+            refreshStaging();
+            refreshPresets();
+        }
         rebuildCurrentTabOptions();
         return;
     }
@@ -795,8 +1152,7 @@ void Application::handleMainTabAction(Action act) {
         tabOptions_[listCursor_].activate();
     } else if (act == Action::ActionX && activeTab_ == MainTab::AppPresets) {
         // Delete user preset if highlighted
-        int baseIdx = 6;  // 6 app items before preset list
-        int pIdx = listCursor_ - baseIdx;
+        int pIdx = listCursor_ - presetListStartIdx_;
         if (pIdx >= 0 && pIdx < static_cast<int>(presets_.size()) && !presets_[pIdx].isBuiltIn) {
             std::error_code ec;
             std::filesystem::remove(presets_[pIdx].path, ec);
@@ -912,35 +1268,75 @@ void Application::handleStagingAction(Action act) {
     if (stagingCursor_ >= stagingScroll_ + kStageRows) stagingScroll_ = stagingCursor_ - kStageRows + 1;
 }
 
+void Application::openRomFileBrowser() {
+    std::error_code ec;
+    if (const StorageRoot* r = activeStorageRoot()) {
+        browserDir_ = std::filesystem::is_directory(r->romsPath, ec) ? r->romsPath : r->rootPath;
+    } else {
+        browserDir_ = StorageManager::cardRoot(config_.storageCard);
+    }
+    browserEntries_ = StorageManager::browseDirectory(browserDir_);
+    browserCursor_ = 0;
+    browserScroll_ = 0;
+    overlay_ = OverlayMode::FileBrowser;
+}
+
+void Application::openOutputDirBrowser(OverlayMode returnOverlay) {
+    dirBrowserReturnOverlay_ = returnOverlay;
+    std::error_code ec;
+    std::filesystem::path startDir = outputBaseDir();
+    if (!std::filesystem::is_directory(startDir, ec)) {
+        if (startDir.has_parent_path() && std::filesystem::is_directory(startDir.parent_path(), ec)) {
+            startDir = startDir.parent_path();
+        } else if (const StorageRoot* r = activeStorageRoot()) {
+            startDir = std::filesystem::is_directory(r->romsPath, ec) ? r->romsPath : r->rootPath;
+        } else {
+            startDir = StorageManager::cardRoot(config_.storageCard);
+        }
+    }
+    browserDir_ = startDir;
+    browserEntries_ = StorageManager::browseDirectoriesOnly(browserDir_);
+    browserCursor_ = 0;
+    browserScroll_ = 0;
+    overlay_ = OverlayMode::DirBrowser;
+}
+
 void Application::handleSetupAction(Action act) {
-    if (act == Action::Up) setupCursor_ = (setupCursor_ + 2) % 3;
-    else if (act == Action::Down) setupCursor_ = (setupCursor_ + 1) % 3;
+    constexpr int kSetupRows = 5;
+    if (act == Action::Up) setupCursor_ = (setupCursor_ + kSetupRows - 1) % kSetupRows;
+    else if (act == Action::Down) setupCursor_ = (setupCursor_ + 1) % kSetupRows;
     else if (act == Action::Left || act == Action::Right) {
         if (setupCursor_ == 0) {
-            config_.storageCard = (config_.storageCard == "sd1") ? "sd2" : "sd1";
+            cycleStorageRoot(act == Action::Right ? +1 : -1);
+            refreshStaging();
+        } else if (setupCursor_ == 3) {
+            config_.detailedPatchView = !config_.detailedPatchView;
+            saveAppConfig();
         }
     } else if (act == Action::Confirm) {
         if (setupCursor_ == 0) {
-            config_.storageCard = (config_.storageCard == "sd1") ? "sd2" : "sd1";
+            cycleStorageRoot(+1);
+            refreshStaging();
         } else if (setupCursor_ == 1) {
-            browserDir_ = StorageManager::cardRoot(config_.storageCard);
-            if (std::filesystem::is_directory(browserDir_ / "ROMS")) {
-                browserDir_ = browserDir_ / "ROMS";
-            }
-            browserEntries_ = StorageManager::browseDirectory(browserDir_);
-            browserCursor_ = 0;
-            browserScroll_ = 0;
-            overlay_ = OverlayMode::FileBrowser;
+            openOutputDirBrowser(OverlayMode::SetupWizard);
         } else if (setupCursor_ == 2) {
+            openRomFileBrowser();
+        } else if (setupCursor_ == 3) {
+            config_.detailedPatchView = !config_.detailedPatchView;
+            saveAppConfig();
+        } else if (setupCursor_ == 4) {
             auto chk = StorageManager::validateJp10Rom(config_.baseRomPath);
             romValid_ = chk.valid;
             if (romValid_) {
+                setupError_.clear();
+                setupActualMd5_.clear();
                 saveAppConfig();
                 refreshStaging();
                 overlay_ = OverlayMode::None;
                 rebuildCurrentTabOptions();
             } else {
                 setupError_ = chk.reason;
+                setupActualMd5_ = chk.md5;
             }
         }
     } else if (act == Action::Back) {
@@ -975,23 +1371,99 @@ void Application::handleBrowserAction(Action act) {
                 config_.baseRomPath = e.fullPath.string();
                 romValid_ = true;
                 setupError_.clear();
+                setupActualMd5_.clear();
                 saveAppConfig();
                 overlay_ = OverlayMode::SetupWizard;
-                setupCursor_ = 2;
+                setupCursor_ = 4;
             } else {
                 setupError_ = e.name + ": " + chk.reason;
+                setupActualMd5_ = chk.md5;
                 overlay_ = OverlayMode::SetupWizard;
             }
         }
     }
 
-    constexpr int kBrowseRows = 11;
+    constexpr int kBrowseRows = 10;
+    if (browserCursor_ < browserScroll_) browserScroll_ = browserCursor_;
+    if (browserCursor_ >= browserScroll_ + kBrowseRows) browserScroll_ = browserCursor_ - kBrowseRows + 1;
+}
+
+void Application::handleDirBrowserAction(Action act) {
+    if (act == Action::Back) {
+        overlay_ = dirBrowserReturnOverlay_;
+        return;
+    }
+    auto confirmCurrentDir = [this]() {
+        config_.outputDir = browserDir_.string();
+        saveAppConfig();
+        refreshStaging();
+        overlay_ = dirBrowserReturnOverlay_;
+        if (overlay_ == OverlayMode::None) {
+            rebuildCurrentTabOptions();
+        }
+    };
+    if (act == Action::Start) {
+        confirmCurrentDir();
+        return;
+    }
+
+    // Row 0 is "[ SELECT THIS FOLDER ]", rows 1..N are browserEntries_
+    int totalRows = 1 + static_cast<int>(browserEntries_.size());
+    if (act == Action::Up) browserCursor_ = (browserCursor_ - 1 + totalRows) % totalRows;
+    else if (act == Action::Down) browserCursor_ = (browserCursor_ + 1) % totalRows;
+    else if (act == Action::Confirm) {
+        if (browserCursor_ == 0) {
+            confirmCurrentDir();
+            return;
+        }
+        int idx = browserCursor_ - 1;
+        if (idx >= 0 && idx < static_cast<int>(browserEntries_.size())) {
+            browserDir_ = browserEntries_[idx].fullPath;
+            browserEntries_ = StorageManager::browseDirectoriesOnly(browserDir_);
+            browserCursor_ = 0;
+            browserScroll_ = 0;
+        }
+    }
+
+    constexpr int kBrowseRows = 10;
     if (browserCursor_ < browserScroll_) browserScroll_ = browserCursor_;
     if (browserCursor_ >= browserScroll_ + kBrowseRows) browserScroll_ = browserCursor_ - kBrowseRows + 1;
 }
 
 void Application::handleGeneratingAction(Action act) {
+    if (act == Action::ActionY) {
+        config_.detailedPatchView = !config_.detailedPatchView;
+        saveAppConfig();
+        return;
+    }
+
     const auto& st = runner_.status();
+    if (config_.detailedPatchView) {
+        constexpr int kLogRows = 13;
+        int totalLines = static_cast<int>(st.steps.size());
+        int maxScroll = std::max(0, totalLines - kLogRows);
+        if (act == Action::Up) {
+            patchLogAutoScroll_ = false;
+            patchLogScroll_ = std::max(0, patchLogScroll_ - 1);
+            return;
+        }
+        if (act == Action::Down) {
+            patchLogScroll_ = std::min(maxScroll, patchLogScroll_ + 1);
+            if (patchLogScroll_ >= maxScroll) patchLogAutoScroll_ = true;
+            return;
+        }
+        if (act == Action::FastDec) {
+            patchLogAutoScroll_ = false;
+            patchLogScroll_ = std::max(0, patchLogScroll_ - 6);
+            return;
+        }
+        if (act == Action::FastInc) {
+            patchLogScroll_ = std::min(maxScroll, patchLogScroll_ + 6);
+            if (patchLogScroll_ >= maxScroll) patchLogAutoScroll_ = true;
+            return;
+        }
+    }
+
     if (st.running) {
         if (act == Action::Back) {
             runner_.cancel();
@@ -1011,6 +1483,44 @@ void Application::handleGeneratingAction(Action act) {
     }
 }
 
+void Application::handleUninstallAction(Action act) {
+    if (act == Action::Back) {
+        overlay_ = OverlayMode::None;
+        return;
+    }
+    constexpr int kRows = 3;
+    if (act == Action::Up) uninstallCursor_ = (uninstallCursor_ + kRows - 1) % kRows;
+    else if (act == Action::Down) uninstallCursor_ = (uninstallCursor_ + 1) % kRows;
+    else if ((act == Action::Left || act == Action::Right) && uninstallCursor_ == 0) {
+        backupPresetsOnUninstall_ = !backupPresetsOnUninstall_;
+    } else if (act == Action::Confirm) {
+        if (uninstallCursor_ == 0) {
+            backupPresetsOnUninstall_ = !backupPresetsOnUninstall_;
+        } else if (uninstallCursor_ == 1) {
+            overlay_ = OverlayMode::None;
+        } else if (uninstallCursor_ == 2) {
+            if (backupPresetsOnUninstall_ && customPresetCount_ > 0) {
+                std::error_code ec;
+                auto backupDir = outputBaseDir() / "alttpr_presets_backup";
+                std::filesystem::create_directories(backupDir, ec);
+                if (!ec && std::filesystem::is_directory(userPresetsDir(), ec)) {
+                    for (const auto& entry : std::filesystem::directory_iterator(userPresetsDir(), ec)) {
+                        if (entry.is_regular_file(ec) && entry.path().extension() == ".json") {
+                            std::filesystem::copy_file(
+                                entry.path(),
+                                backupDir / entry.path().filename(),
+                                std::filesystem::copy_options::overwrite_existing,
+                                ec);
+                        }
+                    }
+                }
+            }
+            uninstallRequested_ = true;
+            running_ = false;
+        }
+    }
+}
+
 void Application::render() {
     theme_.clearScreen();
     renderHeader();
@@ -1026,9 +1536,11 @@ void Application::render() {
 
     if (overlay_ == OverlayMode::SetupWizard) renderSetupWizard();
     else if (overlay_ == OverlayMode::FileBrowser) renderFileBrowser();
+    else if (overlay_ == OverlayMode::DirBrowser) renderDirBrowser();
     else if (overlay_ == OverlayMode::Generating) renderGeneratingOverlay();
     else if (overlay_ == OverlayMode::MessageModal) renderMessageModal();
     else if (overlay_ == OverlayMode::ConfirmQuit) renderConfirmQuit();
+    else if (overlay_ == OverlayMode::ConfirmUninstall) renderConfirmUninstall();
 
     SDL_RenderPresent(renderer_);
 }
@@ -1036,13 +1548,24 @@ void Application::render() {
 void Application::renderHeader() {
     theme_.drawSnesBox(6, 4, 628, 30, true, ThemeColors::kPanelDark);
     theme_.drawTriforce(22, 19, 14);
-    theme_.drawText("ALTTPR PORTABLE v" + versionStr_, 36, 10, theme_.fontTitle(), ThemeColors::kTextGold);
+    std::string title = (platform_ == "portmaster")
+        ? ("ALTTPR PORTABLE - PM v" + versionStr_)
+        : ("ALTTPR PORTABLE v" + versionStr_);
+    theme_.drawText(title, 36, 10, theme_.fontTitle(), ThemeColors::kTextGold);
 
-    std::string sdTag = (config_.storageCard == "sd1") ? "[SD1]" : "[SD2]";
-    theme_.drawText(sdTag, 330, 11, theme_.fontSmall(), ThemeColors::kCyanAccent);
+    std::string rootTag = "[ROMS]";
+    if (const StorageRoot* r = activeStorageRoot()) {
+        if (r->id == "sd1") rootTag = "[SD1]";
+        else if (r->id == "sd2") rootTag = "[SD2]";
+        else if (r->id == "roms2") rootTag = "[SD2]";
+        else if (r->id == "roms") rootTag = "[SD1]";
+        else if (r->id == "portmaster") rootTag = "[PM]";
+        else rootTag = "[" + r->id.substr(0, 4) + "]";
+    }
+    theme_.drawText(rootTag, 342, 11, theme_.fontSmall(), ThemeColors::kCyanAccent);
 
     std::string stageTag = "Staged: " + std::to_string(stagedList_.size());
-    theme_.drawText(stageTag, 385, 11, theme_.fontSmall(),
+    theme_.drawText(stageTag, 396, 11, theme_.fontSmall(),
                     stagedList_.empty() ? ThemeColors::kTextMuted : ThemeColors::kTextGold);
 
     theme_.drawTextRight(
@@ -1122,7 +1645,11 @@ void Application::renderOptionList() {
         theme_.drawRect(628 - 4, barY, 4, barH, ThemeColors::kBorderGold);
     }
 
-    std::string help = (listCursor_ >= 0 && listCursor_ < n) ? tabOptions_[listCursor_].help : "";
+    std::string help;
+    if (listCursor_ >= 0 && listCursor_ < n) {
+        const auto& cur = tabOptions_[listCursor_];
+        help = cur.getHelp ? cur.getHelp() : cur.help;
+    }
     std::string ctrl = "[D-Pad] Move  [</>] Change  [A] Toggle  [L1/R1] Tab  [START] Add Batch  [B] Quit";
     if (activeTab_ == MainTab::AppPresets) {
         ctrl = "[D-Pad] Move  [A] Load/Toggle  [X] Delete User Preset  [L1/R1] Tab  [B] Quit";
@@ -1283,7 +1810,7 @@ void Application::renderStagingTab() {
     }
 
     renderFooter(
-        "Finalizing moves & prefixes all staged .sfc + .txt files in alphabetical order (1_, 2_, 3_...).",
+        "Finalizing moves & numbers staged .sfc files (1_, 2_, 3_...) and keeps .txt spoilers unnumbered.",
         "[D-Pad] Browse  [A/START] Finalize Set  [X] Delete Item  [Y] Clear All  [L1/R1] Tab");
 }
 
@@ -1299,65 +1826,75 @@ void Application::renderFooter(const std::string& helpText, const std::string& c
 
 void Application::renderSetupWizard() {
     theme_.drawRect(0, 0, 640, 480, SDL_Color{0, 0, 0, 180});
-    theme_.drawSnesBox(48, 64, 544, 344, true, ThemeColors::kPanelFill);
+    theme_.drawSnesBox(44, 24, 552, 432, true, ThemeColors::kPanelFill);
 
-    theme_.drawTriforce(74, 88, 16);
-    theme_.drawText("FIRST-TIME / BASE ROM SETUP", 94, 79, theme_.fontTitle(), ThemeColors::kTextGold);
-    theme_.drawText("Select your muOS storage card and unheadered JP 1.0 ALttP ROM:",
-                    70, 108, theme_.fontSmall(), ThemeColors::kTextMain);
+    theme_.drawTriforce(70, 44, 16);
+    theme_.drawText("FIRST-TIME / BASE ROM SETUP", 90, 35, theme_.fontTitle(), ThemeColors::kTextGold);
+    theme_.drawText("Expected JP 1.0 MD5: " + std::string(StorageManager::kJp10Md5),
+                    64, 60, theme_.fontMono(), ThemeColors::kCyanAccent);
 
     auto drawRow = [&](int idx, int y, const std::string& label, const std::string& val, SDL_Color valCol) {
         bool sel = (setupCursor_ == idx);
         if (sel) {
-            theme_.drawRect(64, y, 512, 34, ThemeColors::kRowHighlight);
-            theme_.drawOutline(64, y, 512, 34, ThemeColors::kBorderGold);
-            theme_.drawRightArrow(72, y + 11, 10, ThemeColors::kBorderGold);
+            theme_.drawRect(60, y, 520, 28, ThemeColors::kRowHighlight);
+            theme_.drawOutline(60, y, 520, 28, ThemeColors::kBorderGold);
+            theme_.drawRightArrow(68, y + 8, 9, ThemeColors::kBorderGold);
         }
-        theme_.drawText(label, 90, y + 8, theme_.fontBody(), sel ? ThemeColors::kTextGold : ThemeColors::kTextMain);
-        theme_.drawTextRight(val, 566, y + 8, theme_.fontBody(), valCol);
+        theme_.drawText(label, 86, y + 5, theme_.fontBody(), sel ? ThemeColors::kTextGold : ThemeColors::kTextMain);
+        theme_.drawTextRight(val, 570, y + 5, theme_.fontBody(), valCol);
     };
 
-    drawRow(0, 140, "Target Storage Card",
-            config_.storageCard == "sd1" ? "< SD1 (/mnt/mmc) >" : "< SD2 (/mnt/sdcard) >",
+    std::string rootLabel = activeStorageRoot() ? ("< " + activeStorageRoot()->label + " >") : config_.storageCard;
+    drawRow(0, 84, "Storage Root", rootLabel, ThemeColors::kCyanAccent);
+    drawRow(1, 116, "Output Folder", "[ BROWSE FOLDER (A) ]", ThemeColors::kTextGold);
+    drawRow(2, 148, "Base JP 1.0 ROM (.sfc)", "[ BROWSE FILES (A) ]", ThemeColors::kTextGold);
+    drawRow(3, 180, "Live Patch Output",
+            config_.detailedPatchView ? "< Detailed (Morphe) >" : "< Compact >",
             ThemeColors::kCyanAccent);
 
-    drawRow(1, 184, "Base JP 1.0 ROM (.sfc)", "[ BROWSE FILES (A) ]", ThemeColors::kTextGold);
-
     std::string romText = config_.baseRomPath.empty() ? "No ROM selected yet" : config_.baseRomPath;
-    theme_.drawTextClipped("Path: " + romText, 76, 228, 490, theme_.fontSmall(),
+    theme_.drawTextClipped("ROM: " + romText, 66, 216, 508, theme_.fontSmall(),
                            romValid_ ? ThemeColors::kGreenOn : ThemeColors::kTextMuted);
 
-    theme_.drawText("Output: " + outputBaseDir().string() + "/batch##",
-                    76, 250, theme_.fontSmall(), ThemeColors::kCyanAccent);
+    theme_.drawTextClipped("Out: " + outputBaseDir().string() + "/batch##",
+                           66, 234, 508, theme_.fontSmall(), ThemeColors::kCyanAccent);
 
     if (!setupError_.empty()) {
-        theme_.drawTextClipped("Error: " + setupError_, 76, 276, 490, theme_.fontSmall(), ThemeColors::kRedAlert);
+        theme_.drawTextClipped("Error: " + setupError_, 66, 256, 508, theme_.fontSmall(), ThemeColors::kRedAlert);
+        if (!setupActualMd5_.empty()) {
+            theme_.drawTextClipped("Got MD5: " + setupActualMd5_, 66, 274, 508, theme_.fontMono(), ThemeColors::kTextMuted);
+        }
     } else if (romValid_) {
         theme_.drawText("MD5 Verified! Ready to generate offline ALTTPR ROMs.",
-                        76, 276, theme_.fontSmall(), ThemeColors::kGreenOn);
+                        66, 260, theme_.fontSmall(), ThemeColors::kGreenOn);
+    } else {
+        theme_.drawText("Requires unheadered Japanese v1.0 ALttP ROM (1,048,576 bytes).",
+                        66, 260, theme_.fontSmall(), ThemeColors::kTextMuted);
     }
 
-    drawRow(2, 314, "[ SAVE & CONTINUE ]", romValid_ ? "READY" : "NEED ROM",
+    drawRow(4, 304, "[ SAVE & CONTINUE ]", romValid_ ? "READY" : "NEED ROM",
             romValid_ ? ThemeColors::kGreenOn : ThemeColors::kRedAlert);
 
-    theme_.drawTextCentered("[D-Pad] Move  [</>] Card  [A] Select  [B] Cancel/Exit",
-                            320, 378, theme_.fontSmall(), ThemeColors::kTextGold);
+    theme_.drawTextCentered("[D-Pad] Move  [</>] Change  [A] Select  [B] Cancel/Exit",
+                            320, 424, theme_.fontSmall(), ThemeColors::kTextGold);
 }
 
 void Application::renderFileBrowser() {
     theme_.drawRect(0, 0, 640, 480, SDL_Color{0, 0, 0, 190});
-    theme_.drawSnesBox(32, 36, 576, 408, true, ThemeColors::kPanelFill);
+    theme_.drawSnesBox(32, 32, 576, 416, true, ThemeColors::kPanelFill);
 
-    theme_.drawText("SELECT JAPANESE v1.0 ALttP ROM (.sfc)", 50, 48, theme_.fontTitle(), ThemeColors::kTextGold);
-    theme_.drawTextClipped(browserDir_.string(), 50, 70, 540, theme_.fontMono(), ThemeColors::kCyanAccent);
-    theme_.drawRect(44, 88, 552, 2, ThemeColors::kBorderDim);
+    theme_.drawText("SELECT UNHEADERED JP v1.0 ALttP ROM (.sfc)", 50, 42, theme_.fontTitle(), ThemeColors::kTextGold);
+    theme_.drawText("Expected MD5: " + std::string(StorageManager::kJp10Md5),
+                    50, 62, theme_.fontMono(), ThemeColors::kTextMain);
+    theme_.drawTextClipped(browserDir_.string(), 50, 80, 540, theme_.fontMono(), ThemeColors::kCyanAccent);
+    theme_.drawRect(44, 98, 552, 2, ThemeColors::kBorderDim);
 
-    constexpr int kBrowseRows = 11;
+    constexpr int kBrowseRows = 10;
     int n = static_cast<int>(browserEntries_.size());
     int end = std::min(n, browserScroll_ + kBrowseRows);
     for (int i = browserScroll_; i < end; ++i) {
         int row = i - browserScroll_;
-        int y = 96 + row * 28;
+        int y = 106 + row * 28;
         bool sel = (i == browserCursor_);
         if (sel) {
             theme_.drawRect(44, y, 552, 25, ThemeColors::kRowHighlight);
@@ -1370,19 +1907,179 @@ void Application::renderFileBrowser() {
     }
 
     theme_.drawTextCentered("[D-Pad] Browse   [A] Open / Verify ROM   [B] Back to Setup",
-                            320, 416, theme_.fontSmall(), ThemeColors::kTextGold);
+                            320, 418, theme_.fontSmall(), ThemeColors::kTextGold);
+}
+
+void Application::renderDirBrowser() {
+    theme_.drawRect(0, 0, 640, 480, SDL_Color{0, 0, 0, 190});
+    theme_.drawSnesBox(32, 32, 576, 416, true, ThemeColors::kPanelFill);
+
+    theme_.drawText("SELECT OUTPUT FOLDER (FOR batch## FOLDERS)", 50, 44, theme_.fontTitle(), ThemeColors::kTextGold);
+    theme_.drawTextClipped(browserDir_.string(), 50, 68, 540, theme_.fontMono(), ThemeColors::kCyanAccent);
+    theme_.drawRect(44, 88, 552, 2, ThemeColors::kBorderDim);
+
+    constexpr int kBrowseRows = 10;
+    int totalRows = 1 + static_cast<int>(browserEntries_.size());
+    int end = std::min(totalRows, browserScroll_ + kBrowseRows);
+    for (int i = browserScroll_; i < end; ++i) {
+        int row = i - browserScroll_;
+        int y = 98 + row * 28;
+        bool sel = (i == browserCursor_);
+        if (sel) {
+            theme_.drawRect(44, y, 552, 25, ThemeColors::kRowHighlight);
+            theme_.drawOutline(44, y, 552, 25, ThemeColors::kBorderGold);
+            theme_.drawRightArrow(50, y + 7, 9, ThemeColors::kBorderGold);
+        }
+        if (i == 0) {
+            theme_.drawTextClipped("[ SELECT THIS FOLDER ]  ->  " + browserDir_.filename().string() + "/",
+                                   66, y + 4, 520, theme_.fontMono(), ThemeColors::kGreenOn);
+        } else {
+            const auto& e = browserEntries_[i - 1];
+            theme_.drawTextClipped(e.name, 66, y + 4, 520, theme_.fontMono(), ThemeColors::kTextGold);
+        }
+    }
+
+    theme_.drawTextCentered("[D-Pad] Browse   [A] Open / Select   [START] Use Current   [B] Cancel",
+                            320, 418, theme_.fontSmall(), ThemeColors::kTextGold);
 }
 
 void Application::renderGeneratingOverlay() {
     theme_.drawRect(0, 0, 640, 480, SDL_Color{0, 0, 0, 195});
+    const auto& st = runner_.status();
+
+    auto formatSec = [](int ms) -> std::string {
+        char buf[32];
+        if (ms < 1000) {
+            std::snprintf(buf, sizeof(buf), "%dms", std::max(0, ms));
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.1fs", ms / 1000.0);
+        }
+        return std::string(buf);
+    };
+
+    int elapsedMs = st.totalElapsedMs;
+    if (st.running) {
+        auto now = std::chrono::steady_clock::now();
+        elapsedMs = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - st.startedAt).count());
+    }
+
+    if (config_.detailedPatchView) {
+        // Morphe-style live patch checklist + telemetry overlay
+        theme_.drawSnesBox(20, 18, 600, 444, true, ThemeColors::kPanelFill);
+
+        // Header line
+        if (st.running) {
+            theme_.drawTriforce(44, 38, 16);
+            theme_.drawText("PATCHING RANDOMIZED ROMS...", 62, 29, theme_.fontTitle(), ThemeColors::kTextGold);
+            std::string seedTxt = "Seed " + std::to_string(std::max(1, st.current)) + "/" + std::to_string(st.total);
+            theme_.drawTextRight(seedTxt, 602, 31, theme_.fontBody(), ThemeColors::kCyanAccent);
+        } else if (st.succeeded) {
+            theme_.drawTriforce(44, 38, 16, ThemeColors::kGreenOn);
+            theme_.drawText("ALL DONE!  (" + std::to_string(st.completedSeeds) + " ROM(s) ADDED)",
+                            62, 29, theme_.fontTitle(), ThemeColors::kGreenOn);
+            theme_.drawTextRight("Total Staged: " + std::to_string(stagedList_.size()),
+                                 602, 31, theme_.fontSmall(), ThemeColors::kTextGold);
+        } else {
+            theme_.drawText(st.cancelled ? "GENERATION CANCELLED" : "GENERATION ERROR",
+                            36, 29, theme_.fontTitle(), ThemeColors::kRedAlert);
+            theme_.drawTextRight("Seed " + std::to_string(st.current) + "/" + std::to_string(st.total),
+                                 602, 31, theme_.fontSmall(), ThemeColors::kTextMuted);
+        }
+
+        // Progress bar + percentage
+        theme_.drawProgressBar(34, 54, 514, 18, st.pct);
+        theme_.drawTextRight(std::to_string(st.pct) + "%", 602, 56, theme_.fontSmall(), ThemeColors::kCyanAccent);
+
+        // Live telemetry line (elapsed time + PHP RAM / peak RAM)
+        char statBuf[128];
+        if (st.peakMemMb > 0.0) {
+            std::snprintf(statBuf, sizeof(statBuf), "PHP RAM: %.1f MB  |  Peak: %.1f MB", st.memMb, st.peakMemMb);
+        } else {
+            std::snprintf(statBuf, sizeof(statBuf), "PHP RAM: --");
+        }
+        theme_.drawText("Elapsed: " + formatSec(elapsedMs), 36, 78, theme_.fontSmall(), ThemeColors::kTextMain);
+        theme_.drawTextRight(statBuf, 602, 78, theme_.fontSmall(), ThemeColors::kTextMuted);
+
+        // Scrollable live patch checklist panel
+        theme_.drawSnesBox(32, 98, 576, 300, false, ThemeColors::kPanelDark);
+
+        constexpr int kLogRows = 13;
+        constexpr int kLogRowH = 22;
+        int totalLines = static_cast<int>(st.steps.size());
+        int maxScroll = std::max(0, totalLines - kLogRows);
+        if (patchLogAutoScroll_) {
+            patchLogScroll_ = maxScroll;
+        } else {
+            patchLogScroll_ = std::clamp(patchLogScroll_, 0, maxScroll);
+        }
+
+        int end = std::min(totalLines, patchLogScroll_ + kLogRows);
+        for (int i = patchLogScroll_; i < end; ++i) {
+            int row = i - patchLogScroll_;
+            int y = 105 + row * kLogRowH;
+            const auto& step = st.steps[i];
+
+            std::string badge = "[..]";
+            SDL_Color badgeCol = ThemeColors::kTextGold;
+            SDL_Color textCol = ThemeColors::kTextMain;
+            if (step.status == "ok") {
+                badge = "[OK]";
+                badgeCol = ThemeColors::kGreenOn;
+            } else if (step.status == "error") {
+                badge = "[ERR]";
+                badgeCol = ThemeColors::kRedAlert;
+                textCol = ThemeColors::kRedAlert;
+            } else {
+                // Highlight currently running step subtly
+                theme_.drawRect(37, y - 1, 560, kLogRowH - 1, ThemeColors::kRowHighlight);
+                textCol = ThemeColors::kCyanAccent;
+            }
+
+            theme_.drawText(badge, 42, y + 3, theme_.fontMono(), badgeCol);
+            int maxLabelW = (step.elapsedMs >= 0) ? 444 : 504;
+            theme_.drawTextClipped(step.label, 86, y + 3, maxLabelW, theme_.fontMono(), textCol);
+            if (step.elapsedMs >= 0) {
+                theme_.drawTextRight(formatSec(step.elapsedMs), 594, y + 3, theme_.fontMono(), ThemeColors::kTextMuted);
+            }
+        }
+
+        // Scrollbar for patch log
+        if (totalLines > kLogRows) {
+            int barH = std::max(20, (286 * kLogRows) / totalLines);
+            int barY = 104 + ((286 - barH) * patchLogScroll_) / std::max(1, maxScroll);
+            theme_.drawRect(600, barY, 4, barH, ThemeColors::kBorderGold);
+        }
+
+        // Bottom status / controls bar
+        if (st.running) {
+            theme_.drawTextCentered("[D-Pad] Scroll   [Y] Compact View   [B] Cancel",
+                                    320, 412, theme_.fontSmall(), ThemeColors::kTextGold);
+            theme_.drawTextCentered("Spoiler-safe live log (no item locations or bosses shown)",
+                                    320, 434, theme_.fontSmall(), ThemeColors::kTextMuted);
+        } else if (st.succeeded) {
+            theme_.drawTextCentered("[D-Pad] Scroll   [Y] Compact   [A] Add More   [START] Go to Staging",
+                                    320, 412, theme_.fontSmall(), ThemeColors::kTextGold);
+            theme_.drawTextCentered("Completed in " + formatSec(elapsedMs) +
+                                        "  |  " + std::to_string(totalLines) + " steps logged",
+                                    320, 434, theme_.fontSmall(), ThemeColors::kGreenOn);
+        } else {
+            theme_.drawTextClipped(st.cancelled ? "Cancelled by user." : st.error,
+                                   36, 408, 568, theme_.fontSmall(), ThemeColors::kRedAlert);
+            theme_.drawTextCentered("[D-Pad] Scroll   [Y] Compact   [A/B] Close",
+                                    320, 434, theme_.fontSmall(), ThemeColors::kTextGold);
+        }
+        return;
+    }
+
+    // Compact progress view
     theme_.drawSnesBox(56, 92, 528, 286, true, ThemeColors::kPanelFill);
 
-    const auto& st = runner_.status();
     if (st.running) {
         theme_.drawTriforce(320, 128, 22);
         theme_.drawTextCentered("GENERATING RANDOMIZED ROMS...", 320, 152, theme_.fontTitle(), ThemeColors::kTextGold);
         std::string info = "Seed " + std::to_string(std::max(1, st.current)) + " of " +
-                           std::to_string(st.total) + "  (" + st.stage + ")";
+                           std::to_string(st.total) + "  (" + st.stage + ")  |  " + formatSec(elapsedMs);
         theme_.drawTextCentered(info, 320, 184, theme_.fontBody(), ThemeColors::kTextMain);
         theme_.drawProgressBar(96, 214, 448, 28, st.pct);
         theme_.drawTextCentered(std::to_string(st.pct) + "%", 320, 248, theme_.fontSmall(), ThemeColors::kCyanAccent);
@@ -1390,13 +2087,13 @@ void Application::renderGeneratingOverlay() {
         if (!st.lastRomFile.empty()) {
             theme_.drawTextClipped("Last: " + st.lastRomFile, 80, 284, 480, theme_.fontMono(), ThemeColors::kGreenOn);
         }
-        theme_.drawTextCentered("Press [B] to Cancel", 320, 342, theme_.fontSmall(), ThemeColors::kTextMuted);
+        theme_.drawTextCentered("[Y] Detailed Patch Log   [B] Cancel", 320, 342, theme_.fontSmall(), ThemeColors::kTextGold);
     } else if (st.succeeded) {
         theme_.drawTriforce(320, 122, 22, ThemeColors::kGreenOn);
         theme_.drawTextCentered("BATCH ADDED TO STAGING!", 320, 146, theme_.fontTitle(), ThemeColors::kGreenOn);
         theme_.drawTextCentered(
-            "Generated " + std::to_string(st.completedSeeds) + " ROM(s). Total Staged: " +
-                std::to_string(stagedList_.size()),
+            "Generated " + std::to_string(st.completedSeeds) + " ROM(s) in " + formatSec(elapsedMs) +
+                "  |  Total Staged: " + std::to_string(stagedList_.size()),
             320, 178, theme_.fontBody(), ThemeColors::kTextMain);
         if (!st.lastRomFile.empty()) {
             theme_.drawTextClipped(st.lastRomFile, 80, 212, 480, theme_.fontMono(), ThemeColors::kCyanAccent);
@@ -1410,14 +2107,14 @@ void Application::renderGeneratingOverlay() {
             icons += " ]";
             theme_.drawTextCentered(icons, 320, 242, theme_.fontSmall(), ThemeColors::kTextGold);
         }
-        theme_.drawTextCentered("[A] Add More Settings   [START] Go to Staging to Finalize",
+        theme_.drawTextCentered("[Y] View Patch Log   [A] Add More   [START] Go to Staging",
                                 320, 332, theme_.fontSmall(), ThemeColors::kTextGold);
     } else {
         theme_.drawTextCentered(st.cancelled ? "GENERATION CANCELLED" : "GENERATION ERROR",
                                 320, 130, theme_.fontTitle(), ThemeColors::kRedAlert);
         theme_.drawTextClipped(st.cancelled ? "Cancelled by user." : st.error,
                                80, 184, 480, theme_.fontBody(), ThemeColors::kTextMain);
-        theme_.drawTextCentered("Press [A] or [B] to continue", 320, 332, theme_.fontSmall(), ThemeColors::kTextGold);
+        theme_.drawTextCentered("[Y] View Patch Log   [A/B] Continue", 320, 332, theme_.fontSmall(), ThemeColors::kTextGold);
     }
 }
 
@@ -1452,7 +2149,54 @@ void Application::renderConfirmQuit() {
         theme_.drawTextCentered("Your current settings will be saved automatically.",
                                 320, 214, theme_.fontSmall(), ThemeColors::kTextMain);
     }
-    theme_.drawTextCentered("[A] Exit to muOS      [B] Stay", 320, 276, theme_.fontBody(), ThemeColors::kTextGold);
+    theme_.drawTextCentered("[A] Exit App      [B] Stay", 320, 276, theme_.fontBody(), ThemeColors::kTextGold);
+}
+
+void Application::renderConfirmUninstall() {
+    theme_.drawRect(0, 0, 640, 480, SDL_Color{0, 0, 0, 195});
+    theme_.drawSnesBox(52, 70, 536, 340, true, ThemeColors::kPanelFill);
+
+    theme_.drawTextCentered("UNINSTALL ALTTPR PORTABLE?", 320, 88, theme_.fontTitle(), ThemeColors::kRedAlert);
+    theme_.drawTextCentered("Removes the muOS app folder (binaries, config, logs, staging).",
+                            320, 114, theme_.fontSmall(), ThemeColors::kTextMain);
+    theme_.drawTextClipped("Kept safe: " + outputBaseDir().string() + " (your ROMs)",
+                           72, 136, 496, theme_.fontSmall(), ThemeColors::kGreenOn);
+
+    auto drawRow = [&](int idx, int y, const std::string& label, const std::string& val, SDL_Color labelCol, SDL_Color valCol) {
+        bool sel = (uninstallCursor_ == idx);
+        if (sel) {
+            theme_.drawRect(70, y, 500, 32, ThemeColors::kRowHighlight);
+            theme_.drawOutline(70, y, 500, 32, ThemeColors::kBorderGold);
+            theme_.drawRightArrow(78, y + 10, 9, ThemeColors::kBorderGold);
+        }
+        theme_.drawText(label, 96, y + 7, theme_.fontBody(), sel ? ThemeColors::kTextGold : labelCol);
+        if (!val.empty()) {
+            theme_.drawTextRight(val, 560, y + 7, theme_.fontBody(), valCol);
+        }
+    };
+
+    std::string backupVal = backupPresetsOnUninstall_
+        ? ("< ON (" + std::to_string(customPresetCount_) + ") >")
+        : "< OFF >";
+    drawRow(0, 170, "Backup Custom Presets", backupVal, ThemeColors::kTextMain,
+            backupPresetsOnUninstall_ ? ThemeColors::kGreenOn : ThemeColors::kTextMuted);
+
+    if (backupPresetsOnUninstall_ && customPresetCount_ > 0) {
+        theme_.drawTextClipped("Backup -> " + (outputBaseDir() / "alttpr_presets_backup").string(),
+                               76, 208, 488, theme_.fontMono(), ThemeColors::kCyanAccent);
+    } else if (customPresetCount_ == 0) {
+        theme_.drawText("No custom user presets saved to back up.",
+                        76, 208, theme_.fontSmall(), ThemeColors::kTextMuted);
+    } else {
+        theme_.drawText("Custom user presets will be deleted with the app.",
+                        76, 208, theme_.fontSmall(), ThemeColors::kTextMuted);
+    }
+
+    drawRow(1, 240, "[ CANCEL (Keep App) ]", "", ThemeColors::kTextMain, ThemeColors::kTextMain);
+    drawRow(2, 282, "[ CONFIRM UNINSTALL ]", "DELETE APP", ThemeColors::kRedAlert, ThemeColors::kRedAlert);
+
+    theme_.drawTextCentered("[D-Pad] Move   [</>] Toggle Backup   [A] Select   [B] Cancel",
+                            320, 376, theme_.fontSmall(), ThemeColors::kTextGold);
 }
 
 }  // namespace alttpr

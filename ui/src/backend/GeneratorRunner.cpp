@@ -42,6 +42,8 @@ bool GeneratorRunner::start(
     status_.running = true;
     status_.total = count;
     status_.stage = "starting";
+    status_.startedAt = std::chrono::steady_clock::now();
+    status_.steps.push_back({"boot_php", "running", "Starting offline PHP randomizer engine", -1});
     lineBuf_.clear();
 
     int pipefd[2];
@@ -99,37 +101,43 @@ void GeneratorRunner::poll() {
         return;
     }
 
-    char buf[1024];
-    while (readFd_ >= 0) {
-        ssize_t n = ::read(readFd_, buf, sizeof(buf));
-        if (n > 0) {
-            lineBuf_.append(buf, static_cast<std::size_t>(n));
-            std::size_t pos = 0;
-            while ((pos = lineBuf_.find('\n')) != std::string::npos) {
-                std::string line = lineBuf_.substr(0, pos);
-                lineBuf_.erase(0, pos + 1);
-                if (!line.empty() && line.back() == '\r') {
-                    line.pop_back();
+    auto drainPipe = [&]() {
+        char buf[1024];
+        while (readFd_ >= 0) {
+            ssize_t n = ::read(readFd_, buf, sizeof(buf));
+            if (n > 0) {
+                lineBuf_.append(buf, static_cast<std::size_t>(n));
+                std::size_t pos = 0;
+                while ((pos = lineBuf_.find('\n')) != std::string::npos) {
+                    std::string line = lineBuf_.substr(0, pos);
+                    lineBuf_.erase(0, pos + 1);
+                    if (!line.empty() && line.back() == '\r') {
+                        line.pop_back();
+                    }
+                    if (!line.empty()) {
+                        parseLine(line);
+                    }
                 }
-                if (!line.empty()) {
-                    parseLine(line);
+            } else if (n == 0) {
+                closePipe();
+                break;
+            } else {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
                 }
-            }
-        } else if (n == 0) {
-            closePipe();
-            break;
-        } else {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                closePipe();
                 break;
             }
-            closePipe();
-            break;
         }
-    }
+    };
+
+    drainPipe();
 
     int wstatus = 0;
     pid_t done = ::waitpid(childPid_, &wstatus, WNOHANG);
     if (done == childPid_) {
+        // Drain any final bytes written just before process exit
+        drainPipe();
         // Flush any remaining buffered output
         if (!lineBuf_.empty()) {
             parseLine(lineBuf_);
@@ -139,6 +147,11 @@ void GeneratorRunner::poll() {
         childPid_ = -1;
         status_.running = false;
         status_.finished = true;
+        if (status_.totalElapsedMs <= 0) {
+            auto now = std::chrono::steady_clock::now();
+            status_.totalElapsedMs = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - status_.startedAt).count());
+        }
         if (!status_.cancelled) {
             if (WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0 && status_.error.empty()) {
                 status_.succeeded = true;
@@ -146,6 +159,7 @@ void GeneratorRunner::poll() {
             } else if (status_.error.empty()) {
                 status_.error = "Generator exited with error code " +
                                 std::to_string(WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1);
+                status_.steps.push_back({"exit_err", "error", status_.error, -1});
             }
         }
     }
@@ -170,7 +184,44 @@ void GeneratorRunner::parseLine(const std::string& line) {
     try {
         auto j = nlohmann::json::parse(line);
         std::string ev = j.value("event", "");
-        if (ev == "progress") {
+        if (j.contains("mem_mb") && j["mem_mb"].is_number()) {
+            status_.memMb = j["mem_mb"].get<double>();
+        }
+        if (j.contains("peak_mem_mb") && j["peak_mem_mb"].is_number()) {
+            status_.peakMemMb = j["peak_mem_mb"].get<double>();
+        }
+
+        // Mark initial PHP startup step complete as soon as the first backend event arrives
+        if (!status_.steps.empty() && status_.steps.front().id == "boot_php" &&
+            status_.steps.front().status == "running") {
+            auto now = std::chrono::steady_clock::now();
+            status_.steps.front().status = "ok";
+            status_.steps.front().label = "Offline PHP randomizer engine ready";
+            status_.steps.front().elapsedMs = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - status_.startedAt).count());
+        }
+
+        if (ev == "step") {
+            std::string id = j.value("id", "");
+            std::string st = j.value("status", "running");
+            std::string label = j.value("label", "");
+            int elapsedMs = j.value("elapsed_ms", -1);
+            bool updated = false;
+            if (!id.empty()) {
+                for (auto& s : status_.steps) {
+                    if (s.id == id) {
+                        s.status = st;
+                        if (!label.empty()) s.label = label;
+                        if (elapsedMs >= 0) s.elapsedMs = elapsedMs;
+                        updated = true;
+                        break;
+                    }
+                }
+            }
+            if (!updated && !label.empty()) {
+                status_.steps.push_back({id, st, label, elapsedMs});
+            }
+        } else if (ev == "progress") {
             status_.stage = j.value("stage", "");
             status_.current = j.value("current", status_.current);
             status_.total = j.value("total", status_.total);
@@ -191,8 +242,21 @@ void GeneratorRunner::parseLine(const std::string& line) {
         } else if (ev == "batch_complete") {
             status_.succeeded = true;
             status_.pct = 100;
+            if (j.contains("elapsed_ms") && j["elapsed_ms"].is_number_integer()) {
+                status_.totalElapsedMs = j["elapsed_ms"].get<int>();
+            }
         } else if (ev == "error") {
             status_.error = j.value("message", "Unknown generator error");
+            bool marked = false;
+            for (auto& s : status_.steps) {
+                if (s.status == "running") {
+                    s.status = "error";
+                    marked = true;
+                }
+            }
+            if (!marked) {
+                status_.steps.push_back({"err", "error", status_.error, -1});
+            }
         }
     } catch (...) {
         // Ignore non-JSON stderr/debug lines

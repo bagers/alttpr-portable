@@ -6,7 +6,7 @@ CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter
 SYSROOT_INC ?= .tools/sysroot/usr/include
 MULTIARCH ?= $(shell gcc -dumpmachine 2>/dev/null || echo x86_64-linux-gnu)
 SDL_INC ?= $(shell if [ -d "$(SYSROOT_INC)/SDL2" ]; then echo "-I$(SYSROOT_INC) -I$(SYSROOT_INC)/$(MULTIARCH) -I$(SYSROOT_INC)/SDL2"; else echo "-I/usr/include/SDL2"; fi)
-SDL_LIBS ?= -l:libSDL2-2.0.so.0 -l:libSDL2_ttf-2.0.so.0
+SDL_LIBS ?= -l:libSDL2-2.0.so.0
 
 INCLUDES = -Iui/src -Iui/third_party $(SDL_INC)
 BUILD_DIR ?= build

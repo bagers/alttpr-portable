@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <cassert>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -60,13 +61,19 @@ void testSmartBatchFolderDetection() {
     auto dir = makeTempDir("batch_detect");
 
     // 1. Empty directory -> default zero-padded batch01
+    auto stEmpty = StorageManager::inspectBatchFolders(dir);
+    assert(!stEmpty.hasLegacyUnpadded);
     assert(StorageManager::detectNextBatchName(dir) == "batch01");
+    assert(StorageManager::detectNextBatchName(dir, "unpadded") == "batch1");
 
-    // 2. Existing unpadded batch1..batch4 -> plays nice: batch5
+    // 2. Existing unpadded batch1..batch4 -> detects legacy & switches to unpadded batch5
     std::filesystem::create_directory(dir / "batch1");
     std::filesystem::create_directory(dir / "batch2");
     std::filesystem::create_directory(dir / "batch4");
+    auto stLegacy = StorageManager::inspectBatchFolders(dir);
+    assert(stLegacy.hasLegacyUnpadded);
     assert(StorageManager::detectNextBatchName(dir) == "batch5");
+    assert(StorageManager::detectNextBatchName(dir, "padded") == "batch05");
 
     // 3. Existing unpadded batch9 -> batch10
     std::filesystem::create_directory(dir / "batch9");
@@ -105,13 +112,15 @@ void testFinalizeAlphabeticalPairedPrefixing() {
     assert(res.movedRoms == 3);
     assert(res.movedSpoilers == 2);
 
-    // Verify exact alphabetical numbering & paired .txt prefixes!
+    // Verify exact alphabetical numbering on .sfc ROMs & unnumbered .txt spoilers!
     assert(std::filesystem::exists(res.batchDir / "1_alttpr - NoGlitches-inverted-ganon_a111111111.sfc"));
-    assert(std::filesystem::exists(res.batchDir / "1_alttpr - NoGlitches-inverted-ganon_a111111111.txt"));
+    assert(std::filesystem::exists(res.batchDir / "alttpr - NoGlitches-inverted-ganon_a111111111.txt"));
+    assert(!std::filesystem::exists(res.batchDir / "1_alttpr - NoGlitches-inverted-ganon_a111111111.txt"));
     assert(std::filesystem::exists(res.batchDir / "2_alttpr - NoGlitches-open-ganon_m555555555.sfc"));
-    assert(!std::filesystem::exists(res.batchDir / "2_alttpr - NoGlitches-open-ganon_m555555555.txt"));
+    assert(!std::filesystem::exists(res.batchDir / "alttpr - NoGlitches-open-ganon_m555555555.txt"));
     assert(std::filesystem::exists(res.batchDir / "3_alttpr - NoGlitches-open-ganon_z999999999.sfc"));
-    assert(std::filesystem::exists(res.batchDir / "3_alttpr - NoGlitches-open-ganon_z999999999.txt"));
+    assert(std::filesystem::exists(res.batchDir / "alttpr - NoGlitches-open-ganon_z999999999.txt"));
+    assert(!std::filesystem::exists(res.batchDir / "3_alttpr - NoGlitches-open-ganon_z999999999.txt"));
 
     // Staging should now be empty
     assert(StorageManager::listStagedRoms(stage).empty());
@@ -127,7 +136,8 @@ void testFinalizeAlphabeticalPairedPrefixing() {
     assert(res2.batchName == "batch02");
     assert(res2.movedRoms == 10);
     assert(std::filesystem::exists(res2.batchDir / "01_alttpr - NoGlitches-open-ganon_seeda.sfc"));
-    assert(std::filesystem::exists(res2.batchDir / "10_alttpr - NoGlitches-open-ganon_seedj.txt"));
+    assert(std::filesystem::exists(res2.batchDir / "alttpr - NoGlitches-open-ganon_seedj.txt"));
+    assert(!std::filesystem::exists(res2.batchDir / "10_alttpr - NoGlitches-open-ganon_seedj.txt"));
 
     std::filesystem::remove_all(dir);
 }
@@ -135,8 +145,15 @@ void testFinalizeAlphabeticalPairedPrefixing() {
 void testConfigAndGearSerializationRoundTrip() {
     auto dir = makeTempDir("config");
     AppConfig cfg;
+    assert(cfg.saveLogs == true);
+    assert(cfg.detailedPatchView == true);
+    assert(cfg.batchFolderPadding == "auto");
     cfg.storageCard = "sd1";
+    cfg.outputDir = "/roms/snes/Zelda Randomizer";
     cfg.spoilerFormat = "json";
+    cfg.batchFolderPadding = "padded";
+    cfg.saveLogs = false;
+    cfg.detailedPatchView = false;
     cfg.batchCount = 7;
     cfg.seed.mode = "inverted";
     cfg.seed.bossShuffle = "full";
@@ -153,7 +170,11 @@ void testConfigAndGearSerializationRoundTrip() {
     AppConfig loaded;
     assert(loaded.load(path));
     assert(loaded.storageCard == "sd1");
+    assert(loaded.outputDir == "/roms/snes/Zelda Randomizer");
     assert(loaded.spoilerFormat == "json");
+    assert(loaded.batchFolderPadding == "padded");
+    assert(loaded.saveLogs == false);
+    assert(loaded.detailedPatchView == false);
     assert(loaded.batchCount == 7);
     assert(loaded.seed.mode == "inverted");
     assert(loaded.seed.bossShuffle == "full");
@@ -163,6 +184,55 @@ void testConfigAndGearSerializationRoundTrip() {
     assert(loaded.seed.gear.bottles[0] == 5);
     assert(loaded.seed.gear.startHearts == 6);
     assert(loaded.seed.gear.startRupees == 250);
+
+    // Legacy "generate" spoiler mode from alttpr.com presets normalizes to "on"
+    nlohmann::json legacyJson = {{"spoilers", "generate"}};
+    SeedSettings normalized = SeedSettings::fromJson(legacyJson);
+    assert(normalized.spoilers == "on");
+
+    std::filesystem::remove_all(dir);
+}
+
+void testStorageRootDetectionAndDirBrowser() {
+    auto dir = makeTempDir("roots");
+    std::filesystem::create_directories(dir / "ROMS" / "snes");
+    std::filesystem::create_directories(dir / "ROMS" / "Zelda Randomizer");
+    {
+        std::ofstream ofs(dir / "ROMS" / "dummy.sfc");
+        ofs << "x";
+    }
+
+    // browseDirectoriesOnly should list only subdirectories (and ".."), never files
+    auto dirsOnly = StorageManager::browseDirectoriesOnly(dir / "ROMS");
+    bool sawSnes = false;
+    bool sawZelda = false;
+    for (const auto& e : dirsOnly) {
+        assert(e.isDirectory);
+        if (e.name == "snes/") sawSnes = true;
+        if (e.name == "Zelda Randomizer/") sawZelda = true;
+        assert(e.name != "dummy.sfc");
+    }
+    assert(sawSnes && sawZelda);
+
+    // ALTTPR_ROM_ROOT env var (PortMaster $directory) takes top priority
+    setenv("ALTTPR_ROM_ROOT", dir.c_str(), 1);
+    auto roots = StorageManager::detectStorageRoots();
+    unsetenv("ALTTPR_ROM_ROOT");
+    assert(!roots.empty());
+    assert(roots.front().id == "portmaster");
+    assert(roots.front().romsPath == (dir / "ROMS"));
+
+    // When ALTTPR_ROM_ROOT matches an existing detected root (e.g. sd1), promote without duplicating
+    std::filesystem::create_directories(dir / "sd1" / "ROMS");
+    std::filesystem::create_directories(dir / "sd2" / "ROMS");
+    setenv("ALTTPR_SD_ROOT", dir.c_str(), 1);
+    setenv("ALTTPR_ROM_ROOT", (dir / "sd1").c_str(), 1);
+    auto promoted = StorageManager::detectStorageRoots();
+    unsetenv("ALTTPR_ROM_ROOT");
+    unsetenv("ALTTPR_SD_ROOT");
+    assert(promoted.size() == 2);
+    assert(promoted[0].id == "sd1");
+    assert(promoted[1].id == "sd2");
 
     std::filesystem::remove_all(dir);
 }
@@ -175,6 +245,7 @@ int main() {
     RUN_TEST(testSmartBatchFolderDetection);
     RUN_TEST(testFinalizeAlphabeticalPairedPrefixing);
     RUN_TEST(testConfigAndGearSerializationRoundTrip);
+    RUN_TEST(testStorageRootDetectionAndDirBrowser);
     std::cout << "All " << gTestsRun << " C++17 unit tests PASSED!\n";
     return 0;
 }

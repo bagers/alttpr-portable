@@ -49,6 +49,24 @@ function emitEvent(array $event): void
     fflush(STDOUT);
 }
 
+function emitStep(string $id, string $status, string $label, ?int $elapsedMs = null): void
+{
+    $ev = [
+        'event' => 'step',
+        'id' => $id,
+        'status' => $status,
+        'label' => $label,
+        'mem_mb' => round(memory_get_usage(true) / (1024 * 1024), 1),
+        'peak_mem_mb' => round(memory_get_peak_usage(true) / (1024 * 1024), 1),
+    ];
+    if ($elapsedMs !== null) {
+        $ev['elapsed_ms'] = $elapsedMs;
+    }
+    emitEvent($ev);
+}
+
+$batchStartNs = hrtime(true);
+
 $opts = getopt('', [
     'check-rom',
     'config:',
@@ -101,11 +119,15 @@ if (!is_array($rawConfig)) {
 }
 
 if (!$skipMd5) {
+    $t0 = hrtime(true);
+    emitStep('base_md5', 'running', 'Validating JP 1.0 base ROM (MD5)');
     $check = BpsPatcher::validateBaseRom($baseRomPath);
     if (!$check['valid']) {
+        emitStep('base_md5', 'error', 'Base ROM check failed: ' . $check['reason']);
         emitEvent(['event' => 'error', 'message' => 'Base ROM check failed: ' . $check['reason']]);
         exit(2);
     }
+    emitStep('base_md5', 'ok', 'Validated JP 1.0 base ROM (MD5)', (int) round((hrtime(true) - $t0) / 1e6));
 }
 
 // Prepare base-patched 2 MB ROM once for the entire batch
@@ -123,11 +145,16 @@ register_shutdown_function(static function () use ($basePatchedTemp): void {
 
 try {
     emitEvent(['event' => 'progress', 'stage' => 'base_patch', 'current' => 0, 'total' => $count, 'pct' => 5]);
+    $tBps = hrtime(true);
     if (!$skipMd5 && is_readable($bpsPath)) {
+        emitStep('base_bps', 'running', 'Applying ALTTPR base BPS patch');
         BpsPatcher::applyFile($baseRomPath, $bpsPath, $basePatchedTemp, true);
+        emitStep('base_bps', 'ok', 'Applied ALTTPR base BPS patch', (int) round((hrtime(true) - $tBps) / 1e6));
     } else {
         // Synthetic / pre-patched 2 MB ROM fallback (used in unit tests without copyrighted ROM)
+        emitStep('base_bps', 'running', 'Preparing 2 MB base ROM image');
         copy($baseRomPath, $basePatchedTemp);
+        emitStep('base_bps', 'ok', 'Prepared 2 MB base ROM image', (int) round((hrtime(true) - $tBps) / 1e6));
     }
 
     /** @var EnemizerPatcherInterface $enemizerPatcher */
@@ -139,6 +166,7 @@ try {
 
     for ($i = 1; $i <= $count; $i++) {
         $basePct = (int) round((($i - 1) / $count) * 90) + 5;
+        $seedTag = $count > 1 ? "Seed {$i}/{$count}: " : "";
         emitEvent([
             'event' => 'progress',
             'stage' => 'randomizing',
@@ -162,18 +190,43 @@ try {
                 $refMaxWorld->setAccessible(true);
                 $refMaxWorld->setValue(null, 1);
 
+                $tWorld = hrtime(true);
+                emitStep("s{$i}_world", 'running', "{$seedTag}Building world & logic");
                 $built = SeedConfigMapper::buildWorld($rawConfig);
                 $world = $built['world'];
                 $meta = $built['meta'];
                 $cfg = $built['config'];
+                emitStep(
+                    "s{$i}_world",
+                    'ok',
+                    "{$seedTag}World & logic ({$meta['mode']}/{$meta['goal']})",
+                    (int) round((hrtime(true) - $tWorld) / 1e6)
+                );
 
+                $tFill = hrtime(true);
+                $tryNote = $attempt > 1 ? " (retry {$attempt})" : "";
+                emitStep("s{$i}_fill", 'running', "{$seedTag}Randomizing items & prizes{$tryNote}");
                 $rand = new Randomizer([$world]);
                 $rand->randomize();
+                emitStep(
+                    "s{$i}_fill",
+                    'ok',
+                    "{$seedTag}Randomized items & prizes{$tryNote}",
+                    (int) round((hrtime(true) - $tFill) / 1e6)
+                );
 
+                $tVer = hrtime(true);
+                emitStep("s{$i}_verify", 'running', "{$seedTag}Verifying seed winnability");
                 $worlds = new WorldCollection($rand->getWorlds());
                 if (!$worlds->isWinnable()) {
                     throw new \RuntimeException('Generated seed was unwinnable');
                 }
+                emitStep(
+                    "s{$i}_verify",
+                    'ok',
+                    "{$seedTag}Seed winnability verified",
+                    (int) round((hrtime(true) - $tVer) / 1e6)
+                );
                 $lastErr = null;
                 break;
             } catch (\Throwable $e) {
@@ -181,6 +234,7 @@ try {
             }
         }
         if ($lastErr !== null || $world === null) {
+            emitStep("s{$i}_verify", 'error', "{$seedTag}Failed to generate winnable seed");
             throw new \RuntimeException('Failed to generate winnable seed: ' . ($lastErr ? $lastErr->getMessage() : 'unknown'));
         }
 
@@ -192,6 +246,8 @@ try {
             'pct' => min(95, $basePct + (int) round(45 / $count)),
         ]);
 
+        $tRom = hrtime(true);
+        emitStep("s{$i}_rom", 'running', "{$seedTag}Writing item tables to ROM");
         $rom = new Rom($basePatchedTemp);
         $rom->resize(Rom::SIZE);
 
@@ -202,26 +258,39 @@ try {
         }
 
         $world->writeToRom($rom, true);
+        emitStep("s{$i}_rom", 'ok', "{$seedTag}Wrote item tables to ROM", (int) round((hrtime(true) - $tRom) / 1e6));
 
         // Pure-PHP Boss Shuffle (via pluggable EnemizerPatcherInterface)
         if ($enemizerPatcher !== null && $enemizerPatcher->isNeeded($world)) {
+            $tBoss = hrtime(true);
+            $bossMode = (string) ($cfg['enemizer']['boss_shuffle'] ?? 'simple');
+            emitStep("s{$i}_boss", 'running', "{$seedTag}Applying Boss Shuffle ({$bossMode})");
             $enemizerPatcher->apply($world, $rom, $basePatchedTemp);
+            emitStep("s{$i}_boss", 'ok', "{$seedTag}Applied Boss Shuffle ({$bossMode})", (int) round((hrtime(true) - $tBoss) / 1e6));
         }
 
         $tournament = (bool) ($cfg['tournament'] ?? false);
         if ($tournament) {
+            $tTourn = hrtime(true);
+            emitStep("s{$i}_tourn", 'running', "{$seedTag}Applying Race ROM rummaging");
             $rom->setTournamentType('standard');
             $rom->rummageTable();
+            emitStep("s{$i}_tourn", 'ok', "{$seedTag}Applied Race ROM rummaging", (int) round((hrtime(true) - $tTourn) / 1e6));
         }
 
         // Apply ROM cosmetics & feel settings
+        $tCosm = hrtime(true);
+        emitStep("s{$i}_cosm", 'running', "{$seedTag}Applying ROM cosmetics & feel");
         RomCosmetics::apply(
             $rom,
             $cfg['cosmetics'] ?? [],
             $tournament,
             (bool) ($cfg['allow_quickswap'] ?? true)
         );
+        emitStep("s{$i}_cosm", 'ok', "{$seedTag}Applied ROM cosmetics & feel", (int) round((hrtime(true) - $tCosm) / 1e6));
 
+        $tSave = hrtime(true);
+        emitStep("s{$i}_save", 'running', "{$seedTag}Updating checksum & saving .sfc");
         $rom->updateChecksum();
 
         $seedRecord = $world->getSeedRecord();
@@ -246,12 +315,17 @@ try {
         $romOutPath = rtrim($outDir, '/') . '/' . $romFilename;
 
         if (!$rom->save($romOutPath)) {
+            emitStep("s{$i}_save", 'error', "{$seedTag}Failed to save ROM file");
             throw new \RuntimeException("Failed to save generated ROM: {$romOutPath}");
         }
+        emitStep("s{$i}_save", 'ok', "{$seedTag}Saved {$romFilename}", (int) round((hrtime(true) - $tSave) / 1e6));
 
         $spoilerOutPath = '';
         $spoilerSetting = (string) ($cfg['spoilers'] ?? 'on');
         if ($spoilerSetting !== 'off') {
+            $tSp = hrtime(true);
+            $fmtLabel = $spoilerFormat === SpoilerFormatter::FORMAT_JSON ? 'JSON' : 'Readable';
+            emitStep("s{$i}_spoiler", 'running', "{$seedTag}Writing {$fmtLabel} spoiler (.txt)");
             $spoilerData = $world->getSpoiler([
                 'entry_crystals_ganon' => $meta['entry_crystals_ganon'],
                 'entry_crystals_tower' => $meta['entry_crystals_tower'],
@@ -273,7 +347,10 @@ try {
 
             $spoilerOutPath = rtrim($outDir, '/') . '/' . $stem . '.txt';
             file_put_contents($spoilerOutPath, $spoilerText);
+            emitStep("s{$i}_spoiler", 'ok', "{$seedTag}Wrote {$fmtLabel} spoiler (.txt)", (int) round((hrtime(true) - $tSp) / 1e6));
         }
+
+        emitStep("s{$i}_hash", 'ok', "{$seedTag}Hash: [" . implode(' | ', $iconNames) . ']');
 
         $entry = [
             'event' => 'seed_done',
@@ -290,6 +367,8 @@ try {
             'goal' => $meta['goal'],
             'logic' => $meta['logic'],
             'boss_shuffle' => (string) ($cfg['enemizer']['boss_shuffle'] ?? 'none'),
+            'mem_mb' => round(memory_get_usage(true) / (1024 * 1024), 1),
+            'peak_mem_mb' => round(memory_get_peak_usage(true) / (1024 * 1024), 1),
         ];
         $results[] = $entry;
         emitEvent($entry);
@@ -299,6 +378,9 @@ try {
         'event' => 'batch_complete',
         'count' => count($results),
         'seeds' => $results,
+        'elapsed_ms' => (int) round((hrtime(true) - $batchStartNs) / 1e6),
+        'mem_mb' => round(memory_get_usage(true) / (1024 * 1024), 1),
+        'peak_mem_mb' => round(memory_get_peak_usage(true) / (1024 * 1024), 1),
     ]);
     exit(0);
 } catch (\Throwable $e) {

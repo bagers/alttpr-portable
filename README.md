@@ -1,8 +1,8 @@
 # ALTTPR Portable
 
-An offline, handheld-native **A Link to the Past Randomizer** batch generator with a Classic SNES-themed 640×480 UI, built for the **Anbernic RG35XX-H** running **muOS** (and architected for future PortMaster / multi-handheld support).
+An offline, handheld-native **A Link to the Past Randomizer** batch generator with a Classic SNES-themed UI, built for **PortMaster (`aarch64`)** (muOS, ArkOS, KNULLI, ROCKNIX, JELOS, AmberELEC, CrossMix, Batocera) and **muOS** native Applications.
 
-Powered by an embedded headless port of [`sporchia/alttp_vt_randomizer`](https://github.com/sporchia/alttp_vt_randomizer) running on a standalone static ARM64 PHP 8.2 runtime, paired with a native C++17 + SDL2 gamepad frontend and a pure-PHP Boss Shuffle ROM patcher.
+Powered by an embedded headless port of [`sporchia/alttp_vt_randomizer`](https://github.com/sporchia/alttp_vt_randomizer) running on a standalone static ARM64 PHP 8.2 runtime, paired with a zero-extra-dep C++17 + SDL2 (`stb_truetype`) gamepad frontend and a pure-PHP Boss Shuffle ROM patcher.
 
 ---
 
@@ -17,17 +17,25 @@ Powered by an embedded headless port of [`sporchia/alttp_vt_randomizer`](https:/
   - **Item Pool Tweaks:** 1-click **Half Magic → Quarter Magic** swap, synced **Start with Pegasus Boots** toggle, and Triforce Piece count.
 - **Multi-Batch Staging Workflow:**
   - Generate multiple batches with different settings into a temporary staging set.
-  - Finalize the whole set into `<SD>/ROMS/Zelda Randomizer/batch##/` with automatic `batch##` numbering (respecting existing padded or unpadded folders; defaults to `batch01` when empty) and alphabetical `1_`, `2_`, `3_` prefixing on paired `.sfc` and `.txt` spoiler files.
+  - Finalize the whole set into `<SD>/ROMS/Zelda Randomizer/batch##/` with automatic `batch##` numbering (respecting existing padded or unpadded folders; defaults to `batch01` when empty), alphabetical `1_`, `2_`, `3_` prefixing on `.sfc` ROMs, and unnumbered `.txt` spoiler files so ROMs stay grouped cleanly at the top.
 - **Readable or JSON Spoiler `.txt` Files:** Toggle between a human-readable plain-text spoiler/playthrough log and standard `alttpr.com` JSON format.
 - **Classic ALttP SNES UI & Nintendo Controls:** `A` Confirm/Toggle, `B` Back/Cancel, `L1`/`R1` Switch Tabs, `START` Generate/Finalize.
 
-## Installation on muOS (Anbernic RG35XX-H)
+## Installation
 
-1. Download the latest `alttpr-portable-vX.Y.Z-muos-aarch64.muxapp` from [GitHub Releases](../../releases).
+### Option 1: PortMaster (muOS, ArkOS, KNULLI, ROCKNIX, JELOS, AmberELEC, CrossMix, Batocera — `aarch64`)
+1. Download `alttpr-portable-vX.Y.Z-portmaster-aarch64.zip` from [GitHub Releases](../../releases).
+2. Drop the `.zip` into PortMaster's `autoinstall/` folder and open **PortMaster** (or unzip `ALTTPR Portable - PM.sh` and `alttprportable/` into your device's `ports/` folder).
+3. Launch **ALTTPR Portable - PM** from **Ports**.
+4. On first launch, confirm your detected storage root / output folder and browse to your legally obtained, unheadered Japanese v1.0 *A Link to the Past* ROM (`MD5: 03a63945398191337e896e5771f77173`).
+
+### Option 2: Native muOS Application (`.muxapp`)
+1. Download `alttpr-portable-vX.Y.Z-muos-aarch64.muxapp` from [GitHub Releases](../../releases).
 2. Copy the `.muxapp` file to `/mnt/sdcard/ARCHIVE/` (SD2) or `/mnt/mmc/ARCHIVE/` (SD1).
 3. On your handheld, open **Applications → Archive Manager** and install `alttpr-portable-...muxapp`.
 4. Launch **ALTTPR Portable** from **Applications**.
-5. On first launch, choose your target card (**SD2** or **SD1**) and browse to your legally obtained, unheadered Japanese v1.0 *A Link to the Past* ROM (`MD5: 03a63945398191337e896e5771f77173`).
+5. On first launch, choose your storage root / output folder and browse to your legally obtained, unheadered Japanese v1.0 *A Link to the Past* ROM (`MD5: 03a63945398191337e896e5771f77173`).
+6. To uninstall the muOS app cleanly later (with an optional backup of custom presets, never touching your generated ROMs), open the **`APP`** tab and select **`[ UNINSTALL ALTTPR PORTABLE ]`**.
 
 > **Note:** No Nintendo ROMs or copyrighted game assets are included in this repository or release packages.
 
@@ -44,6 +52,10 @@ Powered by an embedded headless port of [`sporchia/alttp_vt_randomizer`](https:/
 | `X` | Clear tab / Remove staged ROM |
 | `Y` | Quick preset / Clear staging set |
 | `START` | Add batch to staging / Finalize staged set |
+
+## About This Project (Free, Non-Commercial & AI-Assisted)
+
+**ALTTPR Portable** is a completely free, non-commercial hobby project created with AI-assisted coding and shared with the handheld retro gaming community for fun. No donations, tips, or monetization are accepted or requested.
 
 ## License
 

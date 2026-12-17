@@ -150,21 +150,120 @@ std::string toLower(std::string s) {
 
 }  // namespace
 
+std::vector<StorageRoot> StorageManager::detectStorageRoots() {
+    std::vector<StorageRoot> roots;
+    std::error_code ec;
+
+    auto resolveRomsSubdir = [&](const std::filesystem::path& base) -> std::filesystem::path {
+        for (const char* sub : {"ROMS", "Roms", "roms"}) {
+            auto cand = base / sub;
+            if (std::filesystem::is_directory(cand, ec)) {
+                return cand;
+            }
+        }
+        return base;
+    };
+
+    auto addIfExists = [&](const std::string& id, const std::string& label,
+                           const std::filesystem::path& rootPath,
+                           const std::filesystem::path& romsPath) {
+        if (!std::filesystem::is_directory(rootPath, ec)) return;
+        std::string normRoms = romsPath.lexically_normal().string();
+        for (const auto& existing : roots) {
+            if (existing.romsPath.lexically_normal().string() == normRoms) {
+                return;
+            }
+        }
+        roots.push_back({id, label, rootPath, romsPath});
+    };
+
+    // 1. Desktop test override
+    if (const char* envRoot = std::getenv("ALTTPR_SD_ROOT"); envRoot && envRoot[0] != '\0') {
+        std::filesystem::path base(envRoot);
+        addIfExists("sd2", "SD2 (/sd2)", base / "sd2", resolveRomsSubdir(base / "sd2"));
+        addIfExists("sd1", "SD1 (/sd1)", base / "sd1", resolveRomsSubdir(base / "sd1"));
+    } else if (std::filesystem::is_directory("/opt/muos", ec)) {
+        // 2. muOS (do not scan stub /roms folder on muOS!)
+        addIfExists("sd2", "SD2 (/mnt/sdcard)", "/mnt/sdcard", resolveRomsSubdir("/mnt/sdcard"));
+        addIfExists("sd1", "SD1 (/mnt/mmc)", "/mnt/mmc", resolveRomsSubdir("/mnt/mmc"));
+    } else if (std::filesystem::is_directory("/userdata/roms", ec)) {
+        // 3. KNULLI / Batocera
+        addIfExists("userdata", "Internal (/userdata/roms)", "/userdata/roms", "/userdata/roms");
+    } else if (std::filesystem::is_directory("/storage/roms", ec)) {
+        // 4. ROCKNIX / JELOS / AmberELEC
+        addIfExists("storage", "Storage (/storage/roms)", "/storage/roms", "/storage/roms");
+    } else if (std::filesystem::is_directory("/mnt/SDCARD/Roms", ec)) {
+        // 5. TrimUI (CrossMix / Stock / NextUI)
+        addIfExists("trimui", "SD (/mnt/SDCARD/Roms)", "/mnt/SDCARD/Roms", "/mnt/SDCARD/Roms");
+    } else if (std::filesystem::is_directory("/roms2", ec) || std::filesystem::is_directory("/roms", ec)) {
+        // 6. ArkOS
+        addIfExists("roms2", "SD2 (/roms2)", "/roms2", "/roms2");
+        addIfExists("roms", "SD1 (/roms)", "/roms", "/roms");
+    }
+
+    // 7. PortMaster $directory hint (ALTTPR_ROM_ROOT):
+    //    If it matches an already-detected clean firmware root (e.g. /mnt/sdcard on muOS),
+    //    promote that root to default instead of adding a duplicate long label.
+    if (const char* envRom = std::getenv("ALTTPR_ROM_ROOT"); envRom && envRom[0] != '\0') {
+        std::filesystem::path base(envRom);
+        if (std::filesystem::is_directory(base, ec)) {
+            auto romsDir = resolveRomsSubdir(base);
+            std::string normRoms = romsDir.lexically_normal().string();
+            std::string normBase = base.lexically_normal().string();
+            int matchedIdx = -1;
+            for (int i = 0; i < static_cast<int>(roots.size()); ++i) {
+                if (roots[i].romsPath.lexically_normal().string() == normRoms ||
+                    roots[i].rootPath.lexically_normal().string() == normBase) {
+                    matchedIdx = i;
+                    break;
+                }
+            }
+            if (matchedIdx > 0) {
+                StorageRoot chosen = roots[matchedIdx];
+                roots.erase(roots.begin() + matchedIdx);
+                roots.insert(roots.begin(), std::move(chosen));
+            } else if (matchedIdx < 0) {
+                std::string shortPath = romsDir.string();
+                if (shortPath.size() > 20) {
+                    shortPath = "..." + shortPath.substr(shortPath.size() - 17);
+                }
+                roots.insert(roots.begin(), {"portmaster", "PM (" + shortPath + ")", base, romsDir});
+            }
+        }
+    }
+
+    // 8. Generic Linux / Steam Deck fallback
+    if (roots.empty()) {
+        if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+            std::filesystem::path hp(home);
+            addIfExists("home", "Home (~)", hp, resolveRomsSubdir(hp));
+        }
+    }
+    if (roots.empty()) {
+        auto cwd = std::filesystem::current_path(ec);
+        roots.push_back({"local", "Local", cwd, cwd});
+    }
+
+    return roots;
+}
+
 std::filesystem::path StorageManager::cardRoot(const std::string& storageCard) {
     if (const char* envRoot = std::getenv("ALTTPR_SD_ROOT"); envRoot && envRoot[0] != '\0') {
         return std::filesystem::path(envRoot) / storageCard;
     }
     if (storageCard == "sd1") {
-        return "/mnt/mmc";
+        if (std::filesystem::exists("/mnt/mmc")) return "/mnt/mmc";
     }
-    // Default SD2 on muOS
-    if (std::filesystem::exists("/mnt/sdcard")) {
-        return "/mnt/sdcard";
+    if (storageCard == "sd2") {
+        if (std::filesystem::exists("/mnt/sdcard")) return "/mnt/sdcard";
     }
-    if (std::filesystem::exists("/mnt/mmc")) {
-        return "/mnt/mmc";
+    auto roots = detectStorageRoots();
+    for (const auto& r : roots) {
+        if (r.id == storageCard) return r.rootPath;
     }
-    // Desktop fallback
+    if (!roots.empty()) {
+        return roots.front().rootPath;
+    }
     return std::filesystem::current_path();
 }
 
@@ -249,12 +348,38 @@ std::vector<DirEntry> StorageManager::browseDirectory(const std::filesystem::pat
     return dirs;
 }
 
-std::string StorageManager::detectNextBatchName(const std::filesystem::path& baseOutDir) {
+std::vector<DirEntry> StorageManager::browseDirectoriesOnly(const std::filesystem::path& dir) {
+    std::vector<DirEntry> dirs;
     std::error_code ec;
-    int maxNum = 0;
-    bool foundAny = false;
-    bool sawUnpaddedSingleDigit = false;
-    bool sawPadded = false;
+
+    if (dir.has_parent_path() && dir != dir.root_path()) {
+        dirs.push_back({"..", dir.parent_path(), true});
+    }
+
+    if (std::filesystem::is_directory(dir, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            std::string name = entry.path().filename().string();
+            if (!name.empty() && name[0] == '.') {
+                continue;
+            }
+            if (entry.is_directory(ec)) {
+                dirs.push_back({name + "/", entry.path(), true});
+            }
+        }
+    }
+
+    auto cmp = [](const DirEntry& a, const DirEntry& b) {
+        if (a.name == "..") return true;
+        if (b.name == "..") return false;
+        return toLower(a.name) < toLower(b.name);
+    };
+    std::sort(dirs.begin(), dirs.end(), cmp);
+    return dirs;
+}
+
+BatchFolderStatus StorageManager::inspectBatchFolders(const std::filesystem::path& baseOutDir) {
+    BatchFolderStatus st;
+    std::error_code ec;
 
     if (std::filesystem::is_directory(baseOutDir, ec)) {
         for (const auto& entry : std::filesystem::directory_iterator(baseOutDir, ec)) {
@@ -278,30 +403,46 @@ std::string StorageManager::detectNextBatchName(const std::filesystem::path& bas
             } catch (...) {
                 continue;
             }
-            foundAny = true;
-            if (val > maxNum) {
-                maxNum = val;
+            st.foundAny = true;
+            if (val > st.maxBatchNum) {
+                st.maxBatchNum = val;
             }
             if (numPart.size() == 1 && val < 10) {
-                sawUnpaddedSingleDigit = true;
+                st.hasLegacyUnpadded = true;
             } else if (numPart.size() >= 2 && numPart[0] == '0') {
-                sawPadded = true;
+                st.hasPadded = true;
             }
         }
     }
 
-    int nextNum = maxNum + 1;
-    // Default to 2-digit zero-padded when no existing batch folders are found;
-    // play nice with existing unpadded folders (e.g. batch1..batch4 -> batch5).
-    bool usePadding = !foundAny || (sawPadded && !sawUnpaddedSingleDigit);
-
+    int nextNum = st.maxBatchNum + 1;
     char buf[32];
-    if (usePadding && nextNum < 100) {
+    if (nextNum < 100) {
         std::snprintf(buf, sizeof(buf), "batch%02d", nextNum);
     } else {
         std::snprintf(buf, sizeof(buf), "batch%d", nextNum);
     }
-    return std::string(buf);
+    st.nextPaddedName = buf;
+
+    std::snprintf(buf, sizeof(buf), "batch%d", nextNum);
+    st.nextUnpaddedName = buf;
+    return st;
+}
+
+std::string StorageManager::detectNextBatchName(
+    const std::filesystem::path& baseOutDir,
+    const std::string& paddingMode) {
+    BatchFolderStatus st = inspectBatchFolders(baseOutDir);
+    bool usePadding = true;
+    if (paddingMode == "padded") {
+        usePadding = true;
+    } else if (paddingMode == "unpadded") {
+        usePadding = false;
+    } else {
+        // Default ("auto"): zero-padded unless legacy unpadded batch1..batch9 folders exist
+        usePadding = !st.hasLegacyUnpadded;
+    }
+    return usePadding ? st.nextPaddedName : st.nextUnpaddedName;
 }
 
 std::vector<StagedRomEntry> StorageManager::listStagedRoms(const std::filesystem::path& stagingDir) {
@@ -380,7 +521,8 @@ bool StorageManager::moveFileSafe(const std::filesystem::path& src, const std::f
 FinalizeResult StorageManager::finalizeStaging(
     const std::filesystem::path& stagingDir,
     const std::filesystem::path& baseOutDir,
-    bool zeroPadFiles) {
+    bool zeroPadFiles,
+    const std::string& folderPaddingMode) {
     FinalizeResult res;
     auto staged = listStagedRoms(stagingDir);
     if (staged.empty()) {
@@ -395,7 +537,7 @@ FinalizeResult StorageManager::finalizeStaging(
         return res;
     }
 
-    res.batchName = detectNextBatchName(baseOutDir);
+    res.batchName = detectNextBatchName(baseOutDir, folderPaddingMode);
     res.batchDir = baseOutDir / res.batchName;
     std::filesystem::create_directories(res.batchDir, ec);
     if (ec) {
@@ -427,7 +569,7 @@ FinalizeResult StorageManager::finalizeStaging(
         res.movedRoms++;
 
         if (item.hasSpoiler && std::filesystem::is_regular_file(item.spoilerPath, ec)) {
-            std::filesystem::path dstTxt = res.batchDir / (pfx + item.stem + ".txt");
+            std::filesystem::path dstTxt = res.batchDir / (item.stem + ".txt");
             if (!moveFileSafe(item.spoilerPath, dstTxt, err)) {
                 res.error = err;
                 return res;
